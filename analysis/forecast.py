@@ -17,11 +17,18 @@ from ta.trend import EMAIndicator, MACD
 from ta.volatility import AverageTrueRange
 
 
-def calculate_next_day_forecast(df: pd.DataFrame) -> Dict:
+def calculate_next_day_forecast(
+    df: pd.DataFrame,
+    ticker: str = "",
+    fundamental_data: Optional[Dict] = None,
+    ihsg_regime: Optional[Dict] = None,
+) -> Dict:
     """
-    Hitung proyeksi arah pergerakan harga untuk esok hari (T+1).
-    Input: DataFrame OHLCV harian dengan minimal 30 baris.
-    Output: Dict berisi probabilitas arah, rentang estimasi harga besok, level penentu, dan skenario taktis.
+    Hitung proyeksi arah pergerakan harga esok hari (T+1) menggunakan 3-Tier Adaptive Model:
+    1. Base Technical Momentum (Closing Strength, Candle Body, Moving Average, Stoch, MACD, Volume)
+    2. Tier 1: Penyesuaian Makro IHSG Berbasis Beta (Sensitivitas Saham vs IHSG)
+    3. Tier 2: Fundamental Safety Overlay (Anti-Trap: Memisahkan Akumulasi Sehat vs Spekulasi Gorengan)
+    4. Tier 3: Dual-Timeframe Probabilities (Peluang Lonjakan Pagi 09:00 vs Daya Tahan Sore 16:00)
     """
     if df.empty or len(df) < 25:
         return {}
@@ -63,7 +70,6 @@ def calculate_next_day_forecast(df: pd.DataFrame) -> Dict:
 
     rsi_s = RSIIndicator(c, window=14).rsi()
     rsi = float(rsi_s.iloc[-1]) if not pd.isna(rsi_s.iloc[-1]) else 50.0
-    rsi_prev = float(rsi_s.iloc[-2]) if len(rsi_s) > 1 and not pd.isna(rsi_s.iloc[-2]) else rsi
 
     macd_obj = MACD(c, window_fast=12, window_slow=26, window_sign=9)
     macd_hist = float(macd_obj.macd_diff().iloc[-1]) if not pd.isna(macd_obj.macd_diff().iloc[-1]) else 0.0
@@ -75,13 +81,11 @@ def calculate_next_day_forecast(df: pd.DataFrame) -> Dict:
     # ─────────────────────────────────────────────────────────
     # 2. MODEL PROBABILITAS ARAH BESOK (MULTI-FACTOR SCORING)
     # ─────────────────────────────────────────────────────────
-    # Base netral 50:50
     score = 50.0
     reasons_bullish = []
     reasons_bearish = []
 
     # Faktor A: Posisi harga penutupan di dalam rentang harian (Closing Strength)
-    # Jika tutup di 80%+ rentang hari ini = pembeli sangat dominan menjelang closing.
     day_range = max(high_p - low_p, 0.001)
     pos_in_range = (curr_p - low_p) / day_range
     if pos_in_range >= 0.70:
@@ -137,30 +141,84 @@ def calculate_next_day_forecast(df: pd.DataFrame) -> Dict:
             score -= 6.0
             reasons_bearish.append(f"Volume distribusi / tekanan jual tebal ({vol_ratio:.1f}x rata-rata)")
 
-    # Batasi probabilitas antara 10% s/d 90% (tidak pernah ada kepastian mutlak di pasar)
-    prob_up = max(10, min(90, int(round(score))))
-    prob_down = 100 - prob_up
+    raw_tech_score = score
 
-    if prob_up >= 60:
-        bias_label = "CENDERUNG NAIK (BULLISH)"
-        bias_color = "#00C853"
-        bias_emoji = "📈"
-        confidence = "Tinggi" if prob_up >= 70 else "Moderat"
-    elif prob_up <= 40:
-        bias_label = "CENDERUNG TURUN (BEARISH)"
-        bias_color = "#D50000"
-        bias_emoji = "📉"
-        confidence = "Tinggi" if prob_down >= 70 else "Moderat"
+    # ─────────────────────────────────────────────────────────
+    # 2B. TIER 1: PENYESUAIAN MAKRO IHSG (BETA-SENSITIVE)
+    # ─────────────────────────────────────────────────────────
+    if ihsg_regime is None:
+        try:
+            from analysis.ihsg import analyze_ihsg_regime
+            ihsg_regime = analyze_ihsg_regime()
+        except Exception:
+            ihsg_regime = {}
+
+    ihsg_score = float(ihsg_regime.get("score", 0))
+    ihsg_light = ihsg_regime.get("traffic_light", "🟡")
+    ihsg_title = ihsg_regime.get("regime_title", "IHSG Netral")
+    ihsg_change = float(ihsg_regime.get("change_pct", 0.0))
+
+    blue_chips = {
+        "BBCA", "BBRI", "BMRI", "BBNI", "TLKM", "ASII", "UNTR", "ICBP",
+        "INDF", "PGAS", "ADRO", "PTBA", "ITMG", "SMGR", "CPIN", "AMRT", "MDKA", "ANTM"
+    }
+    clean_ticker = ticker.upper().replace(".JK", "").strip() if ticker else ""
+    is_blue_chip = clean_ticker in blue_chips
+
+    if is_blue_chip:
+        beta_val = 0.95
+        beta_label = "Tinggi (Selaras Tren IHSG)"
+    elif clean_ticker:
+        beta_val = 0.35
+        beta_label = "Rendah (Small-Cap Mandiri)"
     else:
-        bias_label = "KONSOLIDASI / SIDEWAYS (WAIT & SEE)"
-        bias_color = "#FFD740"
-        bias_emoji = "⚖️"
-        confidence = "Netral"
+        beta_val = 0.60
+        beta_label = "Moderat"
+
+    ihsg_adj = 0.0
+    if ihsg_light == "🟢":
+        ihsg_adj = round(ihsg_score * (0.8 if is_blue_chip else 0.25), 1)
+        ihsg_desc = f"IHSG Bullish ({ihsg_change:+.2f}%) memberi dorongan makro (+{ihsg_adj:.1f}%)"
+    elif ihsg_light == "🔴":
+        ihsg_adj = -round(abs(ihsg_score) * (1.2 if is_blue_chip else 0.4), 1)
+        ihsg_desc = f"IHSG Tertekan ({ihsg_change:+.2f}%) menjadi beban resistensi ({ihsg_adj:.1f}%)"
+    else:
+        ihsg_adj = 0.0
+        ihsg_desc = f"IHSG Konsolidasi ({ihsg_change:+.2f}%), pengaruh netral (0%)"
+
+    score += ihsg_adj
+
+    if ihsg_change <= -1.5 or ihsg_score <= -6:
+        score = min(score, 45.0)
+        reasons_bearish.append("⚠️ Peringatan Panik Makro: IHSG anjlok tajam, probabilitas kenaikan dibatasi!")
+
+    # ─────────────────────────────────────────────────────────
+    # 2C. TIER 2: FUNDAMENTAL SAFETY OVERLAY (ANTI-TRAP)
+    # ─────────────────────────────────────────────────────────
+    if fundamental_data is None and clean_ticker:
+        try:
+            from data.fundamental import fetch_quarterly_financials
+            fundamental_data = fetch_quarterly_financials(clean_ticker)
+        except Exception:
+            fundamental_data = {}
+
+    grade_code = "C"
+    grade_title = "GRADE C (SPEKULATIF)"
+    grade_desc = ""
+
+    if fundamental_data:
+        try:
+            from data.fundamental import classify_tri_factor_grade
+            grade_res = classify_tri_factor_grade(clean_ticker, fundamental_data)
+            grade_code = grade_res.get("grade", "C")
+            grade_title = grade_res.get("title", "GRADE C")
+            grade_desc = grade_res.get("desc", "")
+        except Exception:
+            pass
 
     # ─────────────────────────────────────────────────────────
     # 3. PROYEKSI RENTANG HARGA BESOK (TOM DEMARK & ATR)
     # ─────────────────────────────────────────────────────────
-    # Rumus DeMark Projection T+1:
     if curr_p < open_p:
         x = high_p + (2 * low_p) + curr_p
     elif curr_p > open_p:
@@ -171,25 +229,105 @@ def calculate_next_day_forecast(df: pd.DataFrame) -> Dict:
     demark_high = max(curr_p, round((x / 2.0) - low_p, 0))
     demark_low = min(curr_p, max(1.0, round((x / 2.0) - high_p, 0)))
 
-    # Rentang Volatilitas ATR (0.8x ATR dari harga penutupan)
     atr_buffer = round(atr * 0.8, 0)
     expected_high = round(curr_p + atr_buffer, 0)
     expected_low = max(1.0, round(curr_p - atr_buffer, 0))
 
-    # Gabungkan konsensus rentang harga esok hari
     proj_max = round(max(demark_high, expected_high), 0)
     proj_min = round(min(demark_low, expected_low), 0)
     upside_pct = round((proj_max - curr_p) / curr_p * 100, 1) if curr_p else 0
     downside_pct = round((curr_p - proj_min) / curr_p * 100, 1) if curr_p else 0
 
     # ─────────────────────────────────────────────────────────
-    # 4. PIVOT POINT (LEVEL MAKE-OR-BREAK PENENTU BESOK PAGI)
+    # 4. PIVOT POINT (LEVEL PENENTU BESOK PAGI)
     # ─────────────────────────────────────────────────────────
     pivot = round((high_p + low_p + curr_p) / 3.0, 0)
     r1 = round((2 * pivot) - low_p, 0)
     r2 = round(pivot + (high_p - low_p), 0)
     s1 = round((2 * pivot) - high_p, 0)
     s2 = round(pivot - (high_p - low_p), 0)
+
+    # ─────────────────────────────────────────────────────────
+    # 2D. TIER 3: DUAL-TIMEFRAME PROBABILITIES & LABELING
+    # ─────────────────────────────────────────────────────────
+    prob_up = max(10, min(90, int(round(score))))
+    prob_down = 100 - prob_up
+
+    open_inertia = 8 if pos_in_range >= 0.70 else (-6 if pos_in_range <= 0.30 else 0)
+    prob_open_pop = max(12, min(88, int(round(raw_tech_score + open_inertia))))
+
+    if grade_code == "D":
+        prob_close_sustain = max(15, min(75, prob_up - 22))
+    elif grade_code in ["A", "B"]:
+        prob_close_sustain = max(20, min(85, prob_up + 4))
+    else:
+        prob_close_sustain = max(15, min(80, prob_up - 8))
+
+    if grade_code == "D":
+        signal_character = "⚡ SPEKULATIF (HIGH RISK - SCALPING ONLY)"
+        confidence_tag = "Rendah (Hanya Scalping Kilat)"
+        if prob_up >= 55:
+            bias_label = "CENDERUNG NAIK (SPEKULATIF - SCALP ONLY)"
+            bias_color = "#f59e0b"
+            bias_emoji = "⚡"
+            confidence = "Moderat (Khusus Pagi)"
+            action_plan_tomorrow = (
+                f"⚠️ Peringatan Fundamental Grade D: Perusahaan mencatat rugi/arus kas defisit. "
+                f"Secara teknikal terdapat momentum pembukaan pagi ({prob_open_pop}%), namun risiko guyuran siang sangat tinggi "
+                f"(peluang bertahan sore hanya {prob_close_sustain}%). Boleh scalping cepat jam 09:00-09:30 WIB, "
+                f"wajib pasang Stop Loss disiplin di Rp {s1:,.0f} dan DILARANG SWING!"
+            )
+        else:
+            bias_label = "CENDERUNG TURUN (RISIKO TINGGI)"
+            bias_color = "#ef4444"
+            bias_emoji = "☠️"
+            confidence = "Tinggi (Hindari Beli)"
+            action_plan_tomorrow = "Hindari pembelian. Saham memiliki fundamental rapuh dan tekanan jual teknikal."
+    elif grade_code in ["A", "B"]:
+        signal_character = f"🌟 INSTITUTIONAL / SWING GRADE ({grade_code})"
+        confidence_tag = "Tinggi (Didukung Fundamental)"
+        if prob_up >= 60:
+            bias_label = "CENDERUNG NAIK (BULLISH AKUMULASI SEHAT)"
+            bias_color = "#00C853"
+            bias_emoji = "📈"
+            confidence = "Tinggi"
+            action_plan_tomorrow = (
+                f"Saham memiliki fundamental Grade {grade_code} prima dan struktur akumulasi sehat. "
+                f"Bias esok hari BULLISH ({prob_up}%). Boleh akumulasi beli saat pembukaan atau antre pullback di area Pivot Rp {pivot:,.0f}."
+            )
+        elif prob_up <= 40:
+            bias_label = "CENDERUNG TURUN / KOREKSI SEHAT"
+            bias_color = "#D50000"
+            bias_emoji = "📉"
+            confidence = "Moderat"
+            action_plan_tomorrow = f"Tunggu konfirmasi pantulan di area support Rp {s1:,.0f} sebelum masuk."
+        else:
+            bias_label = "KONSOLIDASI SEHAT (AKUMULASI)"
+            bias_color = "#FFD740"
+            bias_emoji = "⚖️"
+            confidence = "Netral"
+            action_plan_tomorrow = f"Pantau pergerakan di rentang Rp {s1:,.0f} s/d Rp {r1:,.0f}."
+    else:
+        signal_character = "⚖️ TRADING ONLY (MOMENTUM TEKNIKAL)"
+        confidence_tag = "Moderat"
+        if prob_up >= 60:
+            bias_label = "CENDERUNG NAIK (MOMENTUM TEKNIKAL)"
+            bias_color = "#00C853"
+            bias_emoji = "📈"
+            confidence = "Moderat"
+            action_plan_tomorrow = f"Momentum teknikal menguat ({prob_up}%). Entry aman di dekat Pivot Rp {pivot:,.0f} dengan Stop Loss ketat."
+        elif prob_up <= 40:
+            bias_label = "CENDERUNG TURUN (BEARISH)"
+            bias_color = "#D50000"
+            bias_emoji = "📉"
+            confidence = "Moderat"
+            action_plan_tomorrow = f"Tekanan jual aktif. Hindari beli selama harga di bawah Rp {pivot:,.0f}."
+        else:
+            bias_label = "KONSOLIDASI / SIDEWAYS"
+            bias_color = "#FFD740"
+            bias_emoji = "⚖️"
+            confidence = "Netral"
+            action_plan_tomorrow = f"Wait and see di rentang Rp {s1:,.0f} s/d Rp {r1:,.0f}."
 
     # ─────────────────────────────────────────────────────────
     # 5. DUA SKENARIO TAKTIS (BULLISH VS BEARISH)
@@ -210,36 +348,18 @@ def calculate_next_day_forecast(df: pd.DataFrame) -> Dict:
         "action": f"Waspada penurunan lanjutan! Jika harga jebol di bawah Rp {pivot:,.0f}, hindari beli. Yang sudah punya barang, pasang stop loss/exit di bawah Rp {s1:,.0f}.",
     }
 
-    # ─────────────────────────────────────────────────────────
-    # 6. REKOMENDASI PRE-OPENING & JAM 09:00 WIB BESOK
-    # ─────────────────────────────────────────────────────────
-    if prob_up >= 60:
-        action_plan_tomorrow = (
-            f"Bias besok pagi adalah BULLISH ({prob_up}%). "
-            f"Perhatikan sesi Pre-Opening (08:45-09:00 WIB): Jika dibuka gap-up atau bertahan di atas Rp {pivot:,.0f}, "
-            f"peluang kenaikan menuju Rp {r1:,.0f} terbuka lebar. Area aman akumulasi di rentang Rp {pivot:,.0f} - Rp {curr_p:,.0f}."
-        )
-    elif prob_up <= 40:
-        action_plan_tomorrow = (
-            f"Bias besok pagi adalah BEARISH / TEKANAN JUAL ({prob_down}%). "
-            f"JANGAN BURU-BURU HAKA di jam 09:00 WIB. Pantau apakah ada bantalan di area Support Rp {s1:,.0f} s/d Rp {proj_min:,.0f}. "
-            f"Jika kamu masih memegang saham ini dan harga gagal naik di atas Rp {pivot:,.0f}, siapkan exit."
-        )
-    else:
-        action_plan_tomorrow = (
-            f"Bias besok pagi adalah KONSOLIDASI / WAIT & SEE (50:50). "
-            f"Biarkan pasar mencari arah di 15 menit pertama (09:00 - 09:15 WIB). "
-            f"Jadikan level Pivot Rp {pivot:,.0f} sebagai kompas: Hanya beli jika harga kuat di atas Rp {pivot:,.0f} dengan volume tebal."
-        )
-
     return {
         "current_price": curr_p,
         "prob_up": prob_up,
         "prob_down": prob_down,
+        "prob_open_pop": prob_open_pop,
+        "prob_close_sustain": prob_close_sustain,
+        "raw_tech_score": round(raw_tech_score, 1),
         "bias_label": bias_label,
         "bias_color": bias_color,
         "bias_emoji": bias_emoji,
         "confidence": confidence,
+        "signal_character": signal_character,
         "reasons_bullish": reasons_bullish,
         "reasons_bearish": reasons_bearish,
         "demark_high": demark_high,
@@ -259,6 +379,22 @@ def calculate_next_day_forecast(df: pd.DataFrame) -> Dict:
         "scenario_bearish": scenario_bearish,
         "action_plan_tomorrow": action_plan_tomorrow,
         "atr": round(atr, 1),
+        "ihsg_influence": {
+            "regime_title": ihsg_title,
+            "traffic_light": ihsg_light,
+            "change_pct": ihsg_change,
+            "beta": beta_val,
+            "beta_label": beta_label,
+            "adjustment_pct": ihsg_adj,
+            "desc": ihsg_desc,
+        },
+        "fundamental_context": {
+            "grade": grade_code,
+            "title": grade_title,
+            "character": signal_character,
+            "confidence_tag": confidence_tag,
+            "is_toxic": grade_code == "D",
+        },
     }
 
 

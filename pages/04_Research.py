@@ -98,7 +98,7 @@ with tab_today:
         st.info("Data belum cukup untuk kalkulasi prediksi hari ini (minimal butuh 25 hari bursa).")
     else:
         df_yest = df_raw.iloc[:-1].copy() if len(df_raw) > 1 else df_raw.copy()
-        fc_td = calculate_next_day_forecast(df_yest)
+        fc_td = calculate_next_day_forecast(df_yest, ticker=selected)
         
         last_row = df_raw.iloc[-1]
         c_live = float(last_row["close"])
@@ -165,6 +165,16 @@ with tab_today:
                 st.markdown("### 📊 Prediksi Arah Hari Ini")
                 st.metric("Peluang Menguat", f"{p_up_td}%", delta=fc_td.get("bias_label", "NETRAL"))
                 st.progress(p_up_td / 100.0)
+                
+                f_ctx_td = fc_td.get("fundamental_context", {})
+                ihsg_inf_td = fc_td.get("ihsg_influence", {})
+                
+                st.markdown(f"🏷️ **Karakter:** `{f_ctx_td.get('character', 'MODERAT')}`")
+                st.markdown(
+                    f"- 🌅 **Pagi:** `{fc_td.get('prob_open_pop', p_up_td)}%` &nbsp;|&nbsp; "
+                    f"🌇 **Sore:** `{fc_td.get('prob_close_sustain', p_up_td)}%`"
+                )
+                st.markdown(f"- 🌐 **Filter IHSG:** {ihsg_inf_td.get('traffic_light', '🟡')} `{ihsg_inf_td.get('beta_label', 'Moderat')}`")
                 st.markdown(f"- 🔼 **Target Maksimal:** `Rp {p_max_td:,.0f}`")
                 st.markdown(f"- 📍 **Pivot Penentu:** `Rp {pivot_td:,.0f}`")
                 st.markdown(f"- 🔻 **Batas Bawah:** `Rp {p_min_td:,.0f}`")
@@ -1006,7 +1016,7 @@ with tab_forecast:
     if df_raw.empty or len(df_raw) < 25:
         st.info("Data belum cukup untuk kalkulasi proyeksi besok (minimal butuh 25 hari bursa).")
     else:
-        fc = calculate_next_day_forecast(df_raw)
+        fc = calculate_next_day_forecast(df_raw, ticker=selected)
         curr_p = fc.get("current_price", 0)
         p_up = fc.get("prob_up", 50)
         p_down = fc.get("prob_down", 50)
@@ -1016,6 +1026,16 @@ with tab_forecast:
         pivot_val = fc.get("pivot", curr_p)
 
         # ── 1. Probabilitas Arah Banner ────────────────────
+        f_ctx = fc.get("fundamental_context", {})
+        ihsg_inf = fc.get("ihsg_influence", {})
+        toxic_alert = ""
+        if f_ctx.get("is_toxic"):
+            toxic_alert = f"""
+            <div style="background:rgba(239, 68, 68, 0.15); border:1px solid #ef4444; border-radius:8px; padding:10px 14px; margin-top:14px; color:#fca5a5; font-size:0.9em; text-align:left;">
+                ⚠️ <b>PERINGATAN FUNDAMENTAL GRADE D:</b> Perusahaan membukukan kinerja keuangan merah (rugi/bakar kas). Lonjakan harga bersifat spekulasi jangka pendek. <b>HANYA UNTUK SCALPING KILAT</b>, dilarang hold swing!
+            </div>
+            """
+
         st.markdown(
             f"""
             <div style="background:{b_color}18; border: 2px solid {b_color}; border-radius: 12px;
@@ -1024,11 +1044,15 @@ with tab_forecast:
                     Estimasi Arah Sesi Besok (T+1)
                 </div>
                 <h2 style="color: {b_color}; margin: 8px 0;">{b_emoji} {b_label}</h2>
+                <div style="display:inline-block; background:{b_color}25; border:1px solid {b_color}; border-radius:6px; padding:3px 12px; font-weight:700; color:{b_color}; font-size:0.88em; margin-bottom:8px;">
+                    {fc.get('signal_character', '')}
+                </div>
                 <div style="font-size: 1.15em; color: #eee; margin-top: 6px;">
                     Peluang Naik: <b style="color: #00C853;">{p_up}%</b> &nbsp;|&nbsp; 
                     Peluang Turun: <b style="color: #D50000;">{p_down}%</b> &nbsp;
                     <span style="font-size: 0.85em; color: #aaa;">(Tingkat Keyakinan: {fc.get('confidence', 'Moderat')})</span>
                 </div>
+                {toxic_alert}
             </div>
             """,
             unsafe_allow_html=True,
@@ -1037,6 +1061,42 @@ with tab_forecast:
         # Visual Probability Bar
         st.write(f"**Distribusi Probabilitas:** 🟢 Naik {p_up}% vs 🔴 Turun {p_down}%")
         st.progress(p_up / 100.0)
+
+        # ── 1B. Dual-Timeframe Expectancy (Pagi vs Sore) ───
+        c_dt1, c_dt2 = st.columns(2)
+        with c_dt1:
+            st.markdown(
+                f"""
+                <div style="background:#161b22; border-left:4px solid #38bdf8; border-radius:6px; padding:12px 16px;">
+                    <span style="font-size:0.85em; color:#8b949e;">🌅 Sesi Pagi (09:00 - 09:30 WIB)</span>
+                    <h3 style="color:#38bdf8; margin:4px 0;">Peluang Lonjakan: {fc.get('prob_open_pop', p_up)}%</h3>
+                    <span style="font-size:0.82em; color:#c9d1d9;">Inersia dorongan pembeli saat pembukaan bursa. Relevan untuk scalper ambil momentum cepat.</span>
+                </div>
+                """, unsafe_allow_html=True
+            )
+        with c_dt2:
+            sustain_val = fc.get('prob_close_sustain', p_up)
+            sustain_col = "#22c55e" if sustain_val >= 50 else "#ef4444"
+            st.markdown(
+                f"""
+                <div style="background:#161b22; border-left:4px solid {sustain_col}; border-radius:6px; padding:12px 16px;">
+                    <span style="font-size:0.85em; color:#8b949e;">🌇 Sesi Penutupan (16:00 WIB)</span>
+                    <h3 style="color:{sustain_col}; margin:4px 0;">Daya Tahan Penguatan: {sustain_val}%</h3>
+                    <span style="font-size:0.82em; color:#c9d1d9;">Ketahanan terhadap aksi ambil untung (profit taking) / guyuran bandar menjelang sore.</span>
+                </div>
+                """, unsafe_allow_html=True
+            )
+
+        # ── 1C. Filter Makro IHSG Bar ─────────────────────
+        st.markdown(
+            f"""
+            <div style="background:rgba(255,255,255,0.03); border:1px solid #30363d; border-radius:6px; padding:10px 16px; margin-top:14px; font-size:0.88em; color:#c9d1d9;">
+                🌐 <b>Filter Makro IHSG:</b> {ihsg_inf.get('traffic_light', '🟡')} {ihsg_inf.get('regime_title', 'IHSG')} &nbsp;|&nbsp; 
+                <b>Sensitivitas Saham (Beta):</b> {ihsg_inf.get('beta', 1.0)} ({ihsg_inf.get('beta_label', 'Moderat')}) &nbsp;|&nbsp; 
+                <b>Pengaruh:</b> <span style="color:#e6edf3; font-weight:600;">{ihsg_inf.get('desc', '')}</span>
+            </div>
+            """, unsafe_allow_html=True
+        )
 
         st.divider()
 
