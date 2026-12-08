@@ -22,8 +22,66 @@ from ta.momentum import RSIIndicator, StochasticOscillator
 from ta.volatility import BollingerBands, AverageTrueRange
 
 
+IHSG_DB_TICKER = "^JKSE"
+_IHSG_MEM_CACHE: Dict[str, Any] = {"ts": 0.0, "df": None}
+_IHSG_MEM_TTL = 600  # 10 menit
+
+
+def _load_ihsg_from_db(limit: int = 800) -> pd.DataFrame:
+    """Fallback offline: baca IHSG yang pernah tersimpan di database lokal."""
+    try:
+        from database.models import get_price_history
+        rows = get_price_history(IHSG_DB_TICKER, limit=limit)
+        if not rows:
+            return pd.DataFrame()
+        df = pd.DataFrame(rows)[["date", "open", "high", "low", "close", "volume"]]
+        df["date"] = pd.to_datetime(df["date"])
+        return df.sort_values("date").reset_index(drop=True)
+    except Exception:
+        return pd.DataFrame()
+
+
+def _save_ihsg_to_db(df: pd.DataFrame) -> None:
+    try:
+        from database.models import upsert_price_history
+        recs = df[["date", "open", "high", "low", "close", "volume"]].copy()
+        recs["date"] = pd.to_datetime(recs["date"]).dt.strftime("%Y-%m-%d")
+        recs["volume"] = recs["volume"].fillna(0)
+        upsert_price_history(IHSG_DB_TICKER, recs.to_dict("records"))
+    except Exception as e:
+        print(f"[IHSG] Gagal simpan ke DB: {e}")
+
+
+def get_ihsg_history(min_rows: int = 250) -> pd.DataFrame:
+    """IHSG harian dengan cache memori 10 menit, unduh 2 tahun, fallback ke DB lokal."""
+    import time as _t
+    now = _t.time()
+    cached = _IHSG_MEM_CACHE.get("df")
+    if cached is not None and not cached.empty and now - _IHSG_MEM_CACHE["ts"] < _IHSG_MEM_TTL:
+        return cached
+    df = fetch_ihsg_data(period="2y")
+    if df.empty or len(df) < min_rows // 2:
+        df = _load_ihsg_from_db()
+    _IHSG_MEM_CACHE.update(ts=now, df=df)
+    return df
+
+
 def fetch_ihsg_data(period: str = "1y", interval: str = "1d") -> pd.DataFrame:
-    """Download data OHLCV historis IHSG (^JKSE)."""
+    """Download data OHLCV historis IHSG (^JKSE). Tersimpan ke DB; jika offline pakai data DB."""
+    df = _download_ihsg(period, interval)
+    if not df.empty and interval == "1d":
+        df["date"] = pd.to_datetime(df["date"]).dt.tz_localize(None).dt.normalize()
+        _save_ihsg_to_db(df)
+        return df
+    if interval == "1d":
+        db_df = _load_ihsg_from_db()
+        if not db_df.empty:
+            print("[IHSG] Feed online gagal, memakai data IHSG tersimpan di database lokal.")
+            return db_df
+    return df
+
+
+def _download_ihsg(period: str = "1y", interval: str = "1d") -> pd.DataFrame:
     try:
         raw_df = yf.download(
             "^JKSE",

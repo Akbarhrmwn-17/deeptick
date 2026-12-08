@@ -44,13 +44,13 @@ st.caption("Pusat Komando Makro Bursa Efek Indonesia — Analisis Tren Indeks Ac
 # ── Load IHSG Analysis & Forecast ────────────────────────────
 @st.cache_data(ttl=300, show_spinner=False)
 def get_cached_ihsg_all():
-    df = fetch_ihsg_data(period="1y")
+    df = fetch_ihsg_data(period="2y")
     regime = analyze_ihsg_regime(df)
     # Proyeksi untuk BESOK (T+1) dihitung dari data hari ini
-    forecast_tomorrow = calculate_next_day_forecast(df)
+    forecast_tomorrow = calculate_next_day_forecast(df, is_index=True, include_fundamental=False)
     # Proyeksi untuk HARI INI dihitung dari data kemarin (baseline T-1)
     df_yest = df.iloc[:-1].copy() if len(df) > 1 else df.copy()
-    forecast_today = calculate_next_day_forecast(df_yest)
+    forecast_today = calculate_next_day_forecast(df_yest, is_index=True, include_fundamental=False, check_freshness=False)
     return df, regime, forecast_today, forecast_tomorrow, time.time()
 
 

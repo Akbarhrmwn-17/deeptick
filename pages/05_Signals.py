@@ -87,17 +87,17 @@ with tab_radar:
             top_stock = radar_data[0]
             top_prob = top_stock["prob_up"]
 
-            # Top pick banner jika ada
-            if top_prob >= 50:
+            # Top pick banner jika ada yang punya keunggulan positif
+            if top_stock.get("edge_up", 0) >= 3 or top_prob >= 50:
                 st.markdown(
                     f"""
                     <div style="background: rgba(0, 200, 83, 0.12); border: 2px solid #00C853;
                                 border-radius: 12px; padding: 16px 20px; margin-bottom: 20px;">
                         <h4 style="color: #00C853; margin: 0 0 6px 0;">⭐ Top Bullish Candidate Besok: {top_stock['ticker']} ({top_stock['name']})</h4>
                         <div style="font-size: 1.05em; color: #eee;">
-                            Probabilitas Naik: <b>{top_prob}%</b> &nbsp;|&nbsp; 
+                            Naik / Flat / Turun: <b>{top_prob}% / {top_stock.get('prob_flat', 0)}% / {top_stock['prob_down']}%</b> (Edge: <b>{top_stock.get('edge_up', 0):+d}%</b>) &nbsp;|&nbsp; 
                             Harga Acuan: <b>Rp {top_stock['price']:,.0f}</b> &nbsp;|&nbsp; 
-                            Level Penentu (Pivot): <b>Rp {top_stock['pivot']:,.0f}</b> &nbsp;|&nbsp; 
+                            Pivot: <b>Rp {top_stock['pivot']:,.0f}</b> &nbsp;|&nbsp; 
                             Target Atas: <b>Rp {top_stock['proj_max']:,.0f} (+{top_stock['upside_pct']}%)</b>
                         </div>
                         <div style="font-size: 0.9em; color: #ccc; margin-top: 6px;">
@@ -115,7 +115,8 @@ with tab_radar:
                     "Ticker": r["ticker"],
                     "Perusahaan": r["name"],
                     "Harga": f"Rp {r['price']:,.0f}",
-                    "Prob. Naik": f"{r['prob_up']}%",
+                    "Prob. Naik": f"{r['prob_up']}% ({r.get('edge_up', 0):+d}%)",
+                    "Prob. Flat": f"{r.get('prob_flat', 0)}%",
                     "Prob. Turun": f"{r['prob_down']}%",
                     "Arah Bias": f"{r['bias_emoji']} {r['bias_label'].split('(')[0].strip()}",
                     "Pivot Penentu": f"Rp {r['pivot']:,.0f}",
@@ -126,7 +127,7 @@ with tab_radar:
                 })
 
             df_radar_table = pd.DataFrame(radar_rows)
-            st.dataframe(df_radar_table, use_container_width=True, hide_index=True)
+            st.dataframe(df_radar_table, width="stretch", hide_index=True)
 
             st.divider()
 

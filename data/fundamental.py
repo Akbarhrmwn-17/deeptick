@@ -185,6 +185,122 @@ def get_dividend_calendar(tickers: list = None) -> list:
 # QUARTERLY FINANCIAL STATEMENTS & PIOTROSKI F-SCORE ENGINE
 # ════════════════════════════════════════════════════════════════
 
+def _fs_row(df, candidate_list):
+    """Ambil baris laporan keuangan berdasarkan daftar nama kandidat (exact lalu substring)."""
+    if df is None or getattr(df, "empty", True):
+        return None
+    for c in candidate_list:
+        for idx in df.index:
+            if str(idx).strip().lower() == c.strip().lower():
+                return df.loc[idx]
+    for c in candidate_list:
+        for idx in df.index:
+            idx_clean = str(idx).strip().lower()
+            if c.strip().lower() in idx_clean:
+                if "non" in idx_clean and "non" not in c.strip().lower():
+                    continue
+                return df.loc[idx]
+    return None
+
+
+def _fs_val(series, idx):
+    import pandas as pd
+    if series is None or idx is None:
+        return None
+    try:
+        if idx < len(series):
+            v = series.iloc[idx]
+            return None if pd.isna(v) else float(v)
+    except Exception:
+        return None
+    return None
+
+
+def _ratio(a, b):
+    if a is None or b is None or b == 0:
+        return None
+    return a / b
+
+
+def compute_piotroski(inc, bs, cf, i0: int, i1: int, basis: str) -> Dict:
+    """Piotroski F-Score sesuai definisi asli: periode i0 dibanding periode pembanding i1 (setahun sebelumnya).
+
+    Kriteria yang datanya tidak tersedia bernilai None (tidak dihitung lolos) sehingga skor tidak menggelembung.
+    """
+    rev = _fs_row(inc, ["Total Revenue", "Operating Revenue"])
+    ni = _fs_row(inc, ["Net Income Common Stockholders", "Net Income", "Net Income From Continuing Operation Net Minority Interest"])
+    gp = _fs_row(inc, ["Gross Profit"])
+    ocf = _fs_row(cf, ["Operating Cash Flow", "Cash Flow From Continuing Operating Activities", "Cash Flowsfromusedin Operating Activities Direct"])
+    assets = _fs_row(bs, ["Total Assets"])
+    ltd = _fs_row(bs, ["Long Term Debt", "Long Term Debt And Capital Lease Obligation", "Total Debt"])
+    ca = _fs_row(bs, ["Current Assets"])
+    cl = _fs_row(bs, ["Current Liabilities"])
+    sh = _fs_row(bs, ["Ordinary Shares Number", "Share Issued"])
+
+    ni0, ni1 = _fs_val(ni, i0), _fs_val(ni, i1)
+    cfo0 = _fs_val(ocf, i0)
+    a0, a1 = _fs_val(assets, i0), _fs_val(assets, i1)
+    r0, r1 = _fs_val(rev, i0), _fs_val(rev, i1)
+    g0, g1 = _fs_val(gp, i0), _fs_val(gp, i1)
+    d0, d1 = _fs_val(ltd, i0), _fs_val(ltd, i1)
+    ca0, ca1 = _fs_val(ca, i0), _fs_val(ca, i1)
+    cl0, cl1 = _fs_val(cl, i0), _fs_val(cl, i1)
+    s0, s1 = _fs_val(sh, i0), _fs_val(sh, i1)
+
+    roa0, roa1 = _ratio(ni0, a0), _ratio(ni1, a1)
+    lev0, lev1 = _ratio(d0, a0), _ratio(d1, a1)
+    cr0, cr1 = _ratio(ca0, cl0), _ratio(ca1, cl1)
+    gm0, gm1 = _ratio(g0, r0), _ratio(g1, r1)
+    at0, at1 = _ratio(r0, a0), _ratio(r1, a1)
+
+    def _cmp(x, y, fn):
+        return None if (x is None or y is None) else bool(fn(x, y))
+
+    crit = {
+        "ROA Positif": None if roa0 is None else bool(roa0 > 0),
+        "Arus Kas Operasional Positif": None if cfo0 is None else bool(cfo0 > 0),
+        "Pertumbuhan ROA (ΔROA > 0)": _cmp(roa0, roa1, lambda a, b: a > b),
+        "Kualitas Kas (CFO > Laba Bersih)": _cmp(cfo0, ni0, lambda a, b: a > b),
+        "Rasio Utang Menurun (ΔLeverage ≤ 0)": _cmp(lev0, lev1, lambda a, b: a <= b),
+        "Likuiditas Lancar Naik (ΔCR > 0)": _cmp(cr0, cr1, lambda a, b: a > b),
+        "Tanpa Dilusi Saham (Saham Beredar Stabil)": _cmp(s0, s1, lambda a, b: a <= b * 1.005),
+        "Margin Laba Kotor Naik (ΔMargin > 0)": _cmp(gm0, gm1, lambda a, b: a > b),
+        "Perputaran Aset Naik (ΔTurnover > 0)": _cmp(at0, at1, lambda a, b: a > b),
+    }
+    score = sum(1 for v in crit.values() if v is True)
+    n_avail = sum(1 for v in crit.values() if v is not None)
+    return {"f_score": score, "f_score_max": n_avail, "f_criteria": crit, "f_score_basis": basis}
+
+
+def _best_piotroski(t_obj, inc_q, bs_q, cf_q) -> Dict:
+    """Prioritas: laporan TAHUNAN (FY vs FY-1) → kuartal YoY (Q vs Q tahun lalu) → kuartal QoQ (terbatas)."""
+    candidates = []
+    try:
+        inc_a, bs_a, cf_a = t_obj.income_stmt, t_obj.balance_sheet, t_obj.cashflow
+        if inc_a is not None and not inc_a.empty and len(inc_a.columns) >= 2 and bs_a is not None and len(bs_a.columns) >= 2:
+            fy0, fy1 = str(inc_a.columns[0])[:4], str(inc_a.columns[1])[:4]
+            candidates.append(compute_piotroski(inc_a, bs_a, cf_a, 0, 1, f"Laporan Tahunan FY{fy0} vs FY{fy1}"))
+    except Exception:
+        pass
+    if inc_q is not None and not inc_q.empty and len(inc_q.columns) >= 5 and bs_q is not None and len(bs_q.columns) >= 5:
+        candidates.append(compute_piotroski(inc_q, bs_q, cf_q, 0, 4, "Kuartal YoY (kuartal terakhir vs kuartal sama tahun lalu)"))
+    if not candidates and inc_q is not None and not inc_q.empty and len(inc_q.columns) >= 2:
+        candidates.append(compute_piotroski(inc_q, bs_q, cf_q, 0, 1, "Kuartal QoQ (data terbatas, rawan efek musiman)"))
+    if not candidates:
+        return {"f_score": 0, "f_score_max": 0, "f_criteria": {}, "f_score_basis": "Data tidak tersedia"}
+    return max(candidates, key=lambda x: x["f_score_max"])
+
+
+def normalized_f_score(q: Dict) -> int:
+    """Skala 0-9 dari skor dengan kriteria yang tersedia (agar adil saat sebagian data kosong)."""
+    s, m = q.get("f_score", 0) or 0, q.get("f_score_max")
+    if m is None:
+        return int(s)
+    if m < 5:
+        return int(round(s * 9 / 9))  # data terlalu sedikit: jangan diperbesar
+    return int(round(s * 9 / m))
+
+
 _QUARTERLY_CACHE = {}
 _CACHE_TTL_SEC = 3600 * 6  # 6 jam TTL karena laporan kuartalan dirilis 3 bulan sekali
 
@@ -252,18 +368,18 @@ def fetch_quarterly_financials(ticker: str, use_cache: bool = True) -> Dict:
             gm_val = info.get("grossMargins")
 
             if rev_val is not None or ni_val is not None or ocf_val is not None:
+                # Bukan Piotroski asli (tidak ada data pembanding tahun lalu) → Skor Kesehatan Sederhana
                 f_crit = {
-                    "ROA Positif": bool(roa_val is not None and roa_val > 0),
-                    "Arus Kas Operasional Positif": bool(ocf_val is not None and ocf_val > 0),
-                    "Pertumbuhan Laba Positif": bool(ni_val is not None and ni_val > 0),
-                    "Kualitas Kas (CFO > Laba Bersih)": bool(ocf_val is not None and ni_val is not None and ocf_val > ni_val),
-                    "Rasio Utang Aman (DER < 100)": bool(der_val is not None and der_val < 100),
-                    "Likuiditas Lancar Aman (CR > 1.2)": bool(cr_val is not None and cr_val > 1.2),
-                    "Tanpa Dilusi Saham (Stabil)": True,
-                    "Margin Laba Kotor Positif": bool(gm_val is not None and gm_val > 0),
-                    "Perputaran Aset Positif": bool(rev_val is not None and rev_val > 0),
+                    "ROA Positif": None if roa_val is None else bool(roa_val > 0),
+                    "Arus Kas Operasional Positif": None if ocf_val is None else bool(ocf_val > 0),
+                    "Laba Bersih Positif": None if ni_val is None else bool(ni_val > 0),
+                    "Kualitas Kas (CFO > Laba Bersih)": None if (ocf_val is None or ni_val is None) else bool(ocf_val > ni_val),
+                    "Rasio Utang Aman (DER < 100%)": None if der_val is None else bool(der_val < 100),
+                    "Likuiditas Lancar Aman (CR > 1.2)": None if cr_val is None else bool(cr_val > 1.2),
+                    "Omzet Tumbuh (YoY > 0)": None if rev_growth is None else bool(rev_growth > 0),
                 }
-                f_score_val = sum(1 for v in f_crit.values() if v)
+                f_score_val = sum(1 for v in f_crit.values() if v is True)
+                f_score_max = sum(1 for v in f_crit.values() if v is not None)
 
                 if ocf_val is not None and ocf_val < 0:
                     q_stat = "NEGATIVE_CFO"
@@ -287,6 +403,8 @@ def fetch_quarterly_financials(ticker: str, use_cache: bool = True) -> Dict:
                     "net_income_qoq_pct": None,
                     "operating_cash_flow": ocf_val,
                     "f_score": f_score_val,
+                    "f_score_max": f_score_max,
+                    "f_score_basis": "Skor Kesehatan Sederhana (data TTM, bukan Piotroski penuh)",
                     "f_criteria": f_crit,
                     "quality_of_earnings": q_str,
                     "quality_status": q_stat,
@@ -362,57 +480,11 @@ def fetch_quarterly_financials(ticker: str, use_cache: bool = True) -> Dict:
         ni_yoy_pct = round(((ni_0 - ni_yoy) / abs(ni_yoy)) * 100, 2) if ni_0 and ni_yoy and ni_yoy != 0 else None
         ni_qoq_pct = round(((ni_0 - ni_1) / abs(ni_1)) * 100, 2) if ni_0 and ni_1 and ni_1 != 0 else None
 
-        # Piotroski F-Score (9 Items)
-        f_criteria = {}
-
-        # 1. ROA > 0
-        roa_0 = (ni_0 / assets_0) if ni_0 and assets_0 and assets_0 > 0 else 0
-        f_criteria["ROA Positif"] = bool(roa_0 > 0)
-
-        # 2. CFO > 0
-        f_criteria["Arus Kas Operasional Positif"] = bool(ocf_0 is not None and ocf_0 > 0)
-
-        # 3. Delta ROA > 0
-        roa_1 = (ni_1 / assets_1) if ni_1 and assets_1 and assets_1 > 0 else 0
-        f_criteria["Pertumbuhan ROA (ΔROA > 0)"] = bool(roa_0 > roa_1)
-
-        # 4. Accrual: CFO > Net Income
+        # Piotroski F-Score (definisi asli: tahun ini vs tahun lalu)
+        pio = _best_piotroski(t_obj, inc, bs, cf)
+        f_criteria = pio["f_criteria"]
+        f_score = pio["f_score"]
         cfo_gt_ni = bool(ocf_0 is not None and ni_0 is not None and ocf_0 > ni_0)
-        f_criteria["Kualitas Kas (CFO > Laba Bersih)"] = cfo_gt_ni
-
-        # 5. Delta Leverage <= 0
-        lev_0 = (debt_0 / assets_0) if debt_0 and assets_0 and assets_0 > 0 else 0
-        lev_1 = (debt_1 / assets_1) if debt_1 and assets_1 and assets_1 > 0 else 0
-        f_criteria["Rasio Utang Menurun (ΔLeverage ≤ 0)"] = bool(lev_0 <= lev_1 if lev_1 > 0 else True)
-
-        # 6. Delta Current Ratio > 0
-        ca_0 = _safe_val(ca_row, 0)
-        cl_0 = _safe_val(cl_row, 0)
-        ca_1 = _safe_val(ca_row, 1) if bs is not None and len(bs.columns) > 1 else None
-        cl_1 = _safe_val(cl_row, 1) if bs is not None and len(bs.columns) > 1 else None
-        if ca_0 and cl_0 and ca_1 and cl_1 and cl_0 > 0 and cl_1 > 0:
-            f_criteria["Likuiditas Lancar Naik (ΔCR > 0)"] = bool((ca_0 / cl_0) > (ca_1 / cl_1))
-        else:
-            f_criteria["Likuiditas Lancar Naik (ΔCR > 0)"] = bool(assets_0 >= assets_1 if assets_1 else True)
-
-        # 7. No Dilution
-        sh_0 = _safe_val(shares_row, 0)
-        sh_1 = _safe_val(shares_row, 1) if bs is not None and len(bs.columns) > 1 else None
-        f_criteria["Tanpa Dilusi Saham (Saham Beredar Stabil)"] = bool(sh_0 <= sh_1 if sh_0 and sh_1 else True)
-
-        # 8. Delta Gross Margin > 0
-        gp_0 = _safe_val(gross_row, 0)
-        gp_1 = _safe_val(gross_row, 1) if inc is not None and len(inc.columns) > 1 else None
-        gm_0 = (gp_0 / rev_0) if gp_0 and rev_0 and rev_0 > 0 else 0
-        gm_1 = (gp_1 / rev_1) if gp_1 and rev_1 and rev_1 > 0 else 0
-        f_criteria["Margin Laba Kotor Naik (ΔMargin > 0)"] = bool(gm_0 > gm_1)
-
-        # 9. Delta Asset Turnover > 0
-        at_0 = (rev_0 / assets_0) if rev_0 and assets_0 and assets_0 > 0 else 0
-        at_1 = (rev_1 / assets_1) if rev_1 and assets_1 and assets_1 > 0 else 0
-        f_criteria["Perputaran Aset Naik (ΔTurnover > 0)"] = bool(at_0 > at_1)
-
-        f_score = sum(1 for v in f_criteria.values() if v)
 
         # Quality status
         if ocf_0 is not None and ocf_0 < 0:
@@ -453,6 +525,8 @@ def fetch_quarterly_financials(ticker: str, use_cache: bool = True) -> Dict:
             "net_income_qoq_pct": ni_qoq_pct,
             "operating_cash_flow": ocf_0,
             "f_score": f_score,
+            "f_score_max": pio["f_score_max"],
+            "f_score_basis": pio["f_score_basis"],
             "f_criteria": f_criteria,
             "quality_of_earnings": quality_str,
             "quality_status": quality_status,
@@ -475,7 +549,7 @@ def classify_tri_factor_grade(ticker: str, quarterly_data: Dict, cmf_value: floa
     2. Aliran Dana Smart Money (Chaikin Money Flow & Akumulasi)
     3. Keamanan Kas (Cash Flow vs Accounting Profit)
     """
-    f_score = quarterly_data.get("f_score", 0)
+    f_score = normalized_f_score(quarterly_data)
     ni_yoy = quarterly_data.get("net_income_yoy_pct")
     rev_yoy = quarterly_data.get("revenue_yoy_pct")
     quality = quarterly_data.get("quality_status", "UNKNOWN")

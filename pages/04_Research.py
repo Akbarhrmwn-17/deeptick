@@ -25,7 +25,7 @@ from analysis.technical import add_indicators, get_technical_scorecard, get_smar
 from analysis.signals import generate_signals
 from analysis.patterns import detect_patterns, find_support_resistance, get_stochrsi_signal
 from analysis.scalping import generate_scalping_signals, compute_scalping_indicators
-from analysis.forecast import calculate_next_day_forecast
+from analysis.forecast import calculate_next_day_forecast, evaluate_forecast_accuracy, _data_status
 from analysis.calculator import calculate_trade_position, calculate_holding_exit, generate_whatsapp_trading_plan
 
 st.set_page_config(page_title="Research — Saham Monitor", page_icon="🔬", layout="wide")
@@ -65,10 +65,10 @@ with st.sidebar:
 st.subheader(f"📊 {selected} — {stock_info.get('name', '')} | {stock_info.get('sector', '')}")
 
 # ── Load Data ─────────────────────────────────────────────
-df_raw = get_price_df_from_db(selected, limit=500)
+df_raw = get_price_df_from_db(selected, limit=800)
 if df_raw.empty or len(df_raw) < 50:
     try:
-        df_raw = fetch_price_history(selected, period="1y", save_to_db=True)
+        df_raw = fetch_price_history(selected, period="2y", save_to_db=True)
     except Exception:
         pass
 fund = get_fundamental(selected)
@@ -98,9 +98,16 @@ with tab_today:
         st.info("Data belum cukup untuk kalkulasi prediksi hari ini (minimal butuh 25 hari bursa).")
     else:
         df_yest = df_raw.iloc[:-1].copy() if len(df_raw) > 1 else df_raw.copy()
-        fc_td = calculate_next_day_forecast(df_yest, ticker=selected)
+        fc_td = calculate_next_day_forecast(df_yest, ticker=selected, check_freshness=False)
         
         last_row = df_raw.iloc[-1]
+        yest_date_str = str(df_yest.iloc[-1]["date"])[:10]
+        last_date_str = str(last_row["date"])[:10]
+        fresh_td = _data_status(last_row["date"])
+        if fresh_td.get("is_stale"):
+            st.warning(f"{fresh_td['message']} Saat ini tab ini membandingkan prediksi dari **{yest_date_str}** terhadap sesi **{last_date_str}**.")
+        else:
+            st.caption(f"📅 Baseline prediksi: penutupan **{yest_date_str}** ➔ Diuji terhadap sesi **{last_date_str}** (tanpa bocoran data IHSG hari H).")
         c_live = float(last_row["close"])
         h_today = float(last_row["high"])
         l_today = float(last_row["low"])
@@ -162,22 +169,26 @@ with tab_today:
         col_t1, col_t2, col_t3 = st.columns(3)
         with col_t1:
             with st.container(border=True):
-                st.markdown("### 📊 Prediksi Arah Hari Ini")
-                st.metric("Peluang Menguat", f"{p_up_td}%", delta=fc_td.get("bias_label", "NETRAL"))
+                st.markdown("### 📊 Prediksi Arah (Terkalibrasi)")
+                p_flat_td = fc_td.get("prob_flat", 0)
+                edge_td = fc_td.get("edge_up", 0)
+                st.metric("Peluang Naik", f"{p_up_td}% ({edge_td:+d}% vs normal)", delta=fc_td.get("bias_label", "NETRAL"))
+                st.caption(f"Distribusi 3-Arah: 🟢 Naik **{p_up_td}%** | ⚪ Flat **{p_flat_td}%** | 🔴 Turun **{p_down_td}%**")
                 st.progress(p_up_td / 100.0)
                 
                 f_ctx_td = fc_td.get("fundamental_context", {})
                 ihsg_inf_td = fc_td.get("ihsg_influence", {})
+                pop_thr_td = fc_td.get("pop_threshold_pct", 1.0)
                 
                 st.markdown(f"🏷️ **Karakter:** `{f_ctx_td.get('character', 'MODERAT')}`")
                 st.markdown(
-                    f"- 🌅 **Pagi:** `{fc_td.get('prob_open_pop', p_up_td)}%` &nbsp;|&nbsp; "
-                    f"🌇 **Sore:** `{fc_td.get('prob_close_sustain', p_up_td)}%`"
+                    f"- 📈 **High ≥ +{pop_thr_td}%:** `{fc_td.get('prob_open_pop', p_up_td)}%` &nbsp;|&nbsp; "
+                    f"🌇 **Close > Open:** `{fc_td.get('prob_close_sustain', p_up_td)}%`"
                 )
-                st.markdown(f"- 🌐 **Filter IHSG:** {ihsg_inf_td.get('traffic_light', '🟡')} `{ihsg_inf_td.get('beta_label', 'Moderat')}`")
-                st.markdown(f"- 🔼 **Target Maksimal:** `Rp {p_max_td:,.0f}`")
+                st.markdown(f"- 🌐 **Beta 120H vs IHSG:** {ihsg_inf_td.get('traffic_light', '🟡')} `{ihsg_inf_td.get('beta', '-')}` ({ihsg_inf_td.get('beta_label', '-')})")
+                st.markdown(f"- 🔼 **Rentang Atas (P75):** `Rp {p_max_td:,.0f}`")
                 st.markdown(f"- 📍 **Pivot Penentu:** `Rp {pivot_td:,.0f}`")
-                st.markdown(f"- 🔻 **Batas Bawah:** `Rp {p_min_td:,.0f}`")
+                st.markdown(f"- 🔻 **Rentang Bawah (P25):** `Rp {p_min_td:,.0f}`")
 
         with col_t2:
             with st.container(border=True):
@@ -245,7 +256,7 @@ with tab_today:
                 ticktext=[f"Min: {p_min_td:,.0f}", f"S1: {s1_td:,.0f}", f"Pivot: {pivot_td:,.0f}", f"R1: {r1_td:,.0f}", f"Max: {p_max_td:,.0f}"],
             ),
         )
-        st.plotly_chart(fig_td, use_container_width=True)
+        st.plotly_chart(fig_td, width="stretch")
 
         st.divider()
 
@@ -430,7 +441,8 @@ with tab_fund:
             </div>
             <div style="text-align: right;">
                 <span style="font-size: 0.85rem; color: #8b949e;">Piotroski F-Score:</span><br/>
-                <span style="font-size: 1.8rem; font-weight: 900; color: {g_col};">{q_fund.get('f_score', 0)} / 9</span>
+                <span style="font-size: 1.8rem; font-weight: 900; color: {g_col};">{q_fund.get('f_score', 0)} / {q_fund.get('f_score_max') or 9}</span><br/>
+                <span style="font-size: 0.75rem; color: #8b949e;">{q_fund.get('f_score_basis', '')}</span>
             </div>
         </div>
     </div>
@@ -533,50 +545,55 @@ with tab_fund:
     st.divider()
 
     # 3. Piotroski F-Score Checklist (Forensik 9 Parameter)
-    st.subheader(f"🛡️ Bedah Forensik Piotroski F-Score ({q_fund.get('f_score', 0)} / 9 Poin)")
-    st.caption("Piotroski F-Score menguji 9 metrik fundamental untuk membedakan emiten berkinerja unggul dari saham rapuh yang rentan jeblok.")
+    f_max_disp = q_fund.get("f_score_max") or 9
+    f_basis_disp = q_fund.get("f_score_basis", "YoY")
+    st.subheader(f"🛡️ Bedah Forensik Piotroski F-Score ({q_fund.get('f_score', 0)} / {f_max_disp} Poin Tersedia)")
+    st.caption(f"Basis perhitungan: **{f_basis_disp}**. Kriteria yang datanya kosong ditandai ➖ dan **tidak dihitung lolos** agar skor tidak menggelembung.")
+
+    def _render_crit_item(label: str, val):
+        if val is True:
+            st.markdown(f"✅ <span style='color:#22c55e;'>{label}</span>", unsafe_allow_html=True)
+        elif val is False:
+            st.markdown(f"❌ <span style='color:#ef4444;'>{label}</span>", unsafe_allow_html=True)
+        else:
+            st.markdown(f"➖ <span style='color:#8b949e;'>{label} <i>(data tidak tersedia)</i></span>", unsafe_allow_html=True)
 
     f_crit = q_fund.get("f_criteria", {})
     if f_crit:
-        fc1, fc2, fc3 = st.columns(3)
-        with fc1:
-            st.markdown("##### 💵 1. Profitabilitas (Maks 4)")
-            p_keys = [
-                "ROA Positif",
-                "Arus Kas Operasional Positif",
-                "Pertumbuhan ROA (ΔROA > 0)",
-                "Kualitas Kas (CFO > Laba Bersih)",
-            ]
-            for k in p_keys:
-                passed = f_crit.get(k, False)
-                icon = "✅" if passed else "❌"
-                col = "#22c55e" if passed else "#ef4444"
-                st.markdown(f"{icon} <span style='color:{col};'>{k}</span>", unsafe_allow_html=True)
-
-        with fc2:
-            st.markdown("##### 🏦 2. Likuiditas & Utang (Maks 3)")
-            l_keys = [
-                "Rasio Utang Menurun (ΔLeverage ≤ 0)",
-                "Likuiditas Lancar Naik (ΔCR > 0)",
-                "Tanpa Dilusi Saham (Saham Beredar Stabil)",
-            ]
-            for k in l_keys:
-                passed = f_crit.get(k, False)
-                icon = "✅" if passed else "❌"
-                col = "#22c55e" if passed else "#ef4444"
-                st.markdown(f"{icon} <span style='color:{col};'>{k}</span>", unsafe_allow_html=True)
-
-        with fc3:
-            st.markdown("##### ⚙️ 3. Efisiensi Operasional (Maks 2)")
-            e_keys = [
-                "Margin Laba Kotor Naik (ΔMargin > 0)",
-                "Perputaran Aset Naik (ΔTurnover > 0)",
-            ]
-            for k in e_keys:
-                passed = f_crit.get(k, False)
-                icon = "✅" if passed else "❌"
-                col = "#22c55e" if passed else "#ef4444"
-                st.markdown(f"{icon} <span style='color:{col};'>{k}</span>", unsafe_allow_html=True)
+        p_keys = [
+            "ROA Positif",
+            "Arus Kas Operasional Positif",
+            "Pertumbuhan ROA (ΔROA > 0)",
+            "Kualitas Kas (CFO > Laba Bersih)",
+        ]
+        l_keys = [
+            "Rasio Utang Menurun (ΔLeverage ≤ 0)",
+            "Likuiditas Lancar Naik (ΔCR > 0)",
+            "Tanpa Dilusi Saham (Saham Beredar Stabil)",
+        ]
+        e_keys = [
+            "Margin Laba Kotor Naik (ΔMargin > 0)",
+            "Perputaran Aset Naik (ΔTurnover > 0)",
+        ]
+        if any(k in f_crit for k in p_keys) and "Pertumbuhan ROA (ΔROA > 0)" in f_crit:
+            fc1, fc2, fc3 = st.columns(3)
+            with fc1:
+                st.markdown("##### 💵 1. Profitabilitas (Maks 4)")
+                for k in p_keys:
+                    _render_crit_item(k, f_crit.get(k))
+            with fc2:
+                st.markdown("##### 🏦 2. Likuiditas & Utang (Maks 3)")
+                for k in l_keys:
+                    _render_crit_item(k, f_crit.get(k))
+            with fc3:
+                st.markdown("##### ⚙️ 3. Efisiensi Operasional (Maks 2)")
+                for k in e_keys:
+                    _render_crit_item(k, f_crit.get(k))
+        else:
+            cols_fb = st.columns(2)
+            for idx_k, (k, v) in enumerate(f_crit.items()):
+                with cols_fb[idx_k % 2]:
+                    _render_crit_item(k, v)
 
     st.divider()
 
@@ -1011,17 +1028,28 @@ with tab_scalp:
 # ════════════════════════════════════════════════════════
 with tab_forecast:
     st.subheader(f"🔮 Proyeksi & Probabilitas Arah Esok Hari: {selected}")
-    st.caption("Model kuantitatif prediktif berbasis Closing Price Action, Tom DeMark Range, Fast Momentum, dan Volatilitas ATR untuk memprediksi arah sesi perdagangan berikutnya.")
+    st.caption("Probabilitas 3-arah (Naik / Flat / Turun) dikalibrasi empiris dari hari-hari historis dengan kondisi teknikal serupa pada saham ini, dipadukan Beta riil vs IHSG dan rentang persentil historis.")
 
     if df_raw.empty or len(df_raw) < 25:
         st.info("Data belum cukup untuk kalkulasi proyeksi besok (minimal butuh 25 hari bursa).")
     else:
         fc = calculate_next_day_forecast(df_raw, ticker=selected)
+        d_stat = fc.get("data_status", {})
+        if d_stat.get("is_stale") or d_stat.get("is_partial"):
+            st.warning(d_stat.get("message", ""))
+        elif d_stat.get("message"):
+            st.caption(d_stat.get("message", ""))
+
         curr_p = fc.get("current_price", 0)
-        p_up = fc.get("prob_up", 50)
-        p_down = fc.get("prob_down", 50)
+        p_up = fc.get("prob_up", 45)
+        p_flat = fc.get("prob_flat", 10)
+        p_down = fc.get("prob_down", 45)
+        base_up = fc.get("base_up", p_up)
+        base_flat = fc.get("base_flat", p_flat)
+        base_down = fc.get("base_down", p_down)
+        edge_up = fc.get("edge_up", 0)
         b_color = fc.get("bias_color", "#FFD740")
-        b_label = fc.get("bias_label", "KONSOLIDASI")
+        b_label = fc.get("bias_label", "NETRAL")
         b_emoji = fc.get("bias_emoji", "⚖️")
         pivot_val = fc.get("pivot", curr_p)
 
@@ -1032,25 +1060,37 @@ with tab_forecast:
         if f_ctx.get("is_toxic"):
             toxic_alert = f"""
             <div style="background:rgba(239, 68, 68, 0.15); border:1px solid #ef4444; border-radius:8px; padding:10px 14px; margin-top:14px; color:#fca5a5; font-size:0.9em; text-align:left;">
-                ⚠️ <b>PERINGATAN FUNDAMENTAL GRADE D:</b> Perusahaan membukukan kinerja keuangan merah (rugi/bakar kas). Lonjakan harga bersifat spekulasi jangka pendek. <b>HANYA UNTUK SCALPING KILAT</b>, dilarang hold swing!
+                ⚠️ <b>PERINGATAN FUNDAMENTAL GRADE D:</b> Perusahaan membukukan kinerja keuangan merah (rugi/bakar kas). Label ini membatasi gaya trading (<b>HANYA SCALPING KILAT, DILARANG SWING</b>) tanpa memalsukan angka probabilitas teknikal.
             </div>
             """
+
+        calib_note = (
+            f"Dikalibrasi dari <b>{fc.get('n_similar', 0)}</b> hari serupa (total {fc.get('sample_size', 0)} hari bursa) • "
+            f"Base rate normal saham ini: Naik {base_up}% / Flat {base_flat}% / Turun {base_down}% • "
+            f"Keandalan sinyal: <b>{fc.get('signal_reliability', '-')}</b> (r={fc.get('signal_corr', 0):+.2f})"
+            if fc.get("calibrated")
+            else "Sampel historis < 40 hari bursa — menggunakan base rate awal."
+        )
 
         st.markdown(
             f"""
             <div style="background:{b_color}18; border: 2px solid {b_color}; border-radius: 12px;
                         padding: 20px; text-align: center; margin-bottom: 20px;">
                 <div style="font-size: 0.9em; color: #bbb; text-transform: uppercase; letter-spacing: 1px;">
-                    Estimasi Arah Sesi Besok (T+1)
+                    Estimasi Arah Sesi Berikutnya (T+1) — Basis Penutupan {fc.get('as_of_date', '')}
                 </div>
                 <h2 style="color: {b_color}; margin: 8px 0;">{b_emoji} {b_label}</h2>
                 <div style="display:inline-block; background:{b_color}25; border:1px solid {b_color}; border-radius:6px; padding:3px 12px; font-weight:700; color:{b_color}; font-size:0.88em; margin-bottom:8px;">
                     {fc.get('signal_character', '')}
                 </div>
                 <div style="font-size: 1.15em; color: #eee; margin-top: 6px;">
-                    Peluang Naik: <b style="color: #00C853;">{p_up}%</b> &nbsp;|&nbsp; 
-                    Peluang Turun: <b style="color: #D50000;">{p_down}%</b> &nbsp;
-                    <span style="font-size: 0.85em; color: #aaa;">(Tingkat Keyakinan: {fc.get('confidence', 'Moderat')})</span>
+                    Naik: <b style="color: #00C853;">{p_up}%</b> ({edge_up:+d}% vs normal) &nbsp;|&nbsp;
+                    Flat: <b style="color: #cbd5e1;">{p_flat}%</b> &nbsp;|&nbsp;
+                    Turun: <b style="color: #D50000;">{p_down}%</b> &nbsp;
+                    <span style="font-size: 0.85em; color: #aaa;">(Keyakinan: {fc.get('confidence', 'Rendah')})</span>
+                </div>
+                <div style="font-size: 0.82em; color: #94a3b8; margin-top: 6px;">
+                    {calib_note}
                 </div>
                 {toxic_alert}
             </div>
@@ -1058,42 +1098,58 @@ with tab_forecast:
             unsafe_allow_html=True,
         )
 
-        # Visual Probability Bar
-        st.write(f"**Distribusi Probabilitas:** 🟢 Naik {p_up}% vs 🔴 Turun {p_down}%")
-        st.progress(p_up / 100.0)
+        # Visual 3-Class Stacked Probability Bar
+        st.markdown(
+            f"""
+            <div style="margin-bottom: 14px;">
+                <div style="font-size:0.9em; margin-bottom:5px;">
+                    <b>Distribusi Probabilitas 3-Arah:</b>
+                    🟢 Naik <b>{p_up}%</b> &nbsp;•&nbsp; ⚪ Stagnan/Flat <b>{p_flat}%</b> &nbsp;•&nbsp; 🔴 Turun <b>{p_down}%</b>
+                </div>
+                <div style="display:flex; width:100%; height:12px; border-radius:6px; overflow:hidden; background:#1e293b;">
+                    <div style="width:{p_up}%; background:#00C853;"></div>
+                    <div style="width:{p_flat}%; background:#64748b;"></div>
+                    <div style="width:{p_down}%; background:#D50000;"></div>
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
 
-        # ── 1B. Dual-Timeframe Expectancy (Pagi vs Sore) ───
+        # ── 1B. Proksi Intraday Harian (Terkalibrasi OHLC) ───
+        pop_thr = fc.get("pop_threshold_pct", 1.0)
         c_dt1, c_dt2 = st.columns(2)
         with c_dt1:
             st.markdown(
                 f"""
                 <div style="background:#161b22; border-left:4px solid #38bdf8; border-radius:6px; padding:12px 16px;">
-                    <span style="font-size:0.85em; color:#8b949e;">🌅 Sesi Pagi (09:00 - 09:30 WIB)</span>
-                    <h3 style="color:#38bdf8; margin:4px 0;">Peluang Lonjakan: {fc.get('prob_open_pop', p_up)}%</h3>
-                    <span style="font-size:0.82em; color:#c9d1d9;">Inersia dorongan pembeli saat pembukaan bursa. Relevan untuk scalper ambil momentum cepat.</span>
+                    <span style="font-size:0.85em; color:#8b949e;">📈 Proksi Lonjakan Intraday (Data OHLC Harian)</span>
+                    <h3 style="color:#38bdf8; margin:4px 0;">Peluang High ≥ +{pop_thr}%: {fc.get('prob_open_pop', p_up)}%</h3>
+                    <span style="font-size:0.82em; color:#c9d1d9;">Frekuensi historis harga tertinggi besok sempat naik minimal +{pop_thr}% dari penutupan hari ini (estimasi kasar berbasis candle harian, bukan data menit 09:00–09:30).</span>
                 </div>
                 """, unsafe_allow_html=True
             )
         with c_dt2:
             sustain_val = fc.get('prob_close_sustain', p_up)
-            sustain_col = "#22c55e" if sustain_val >= 50 else "#ef4444"
+            sustain_col = "#22c55e" if sustain_val >= 50 else ("#f59e0b" if sustain_val >= 40 else "#ef4444")
             st.markdown(
                 f"""
                 <div style="background:#161b22; border-left:4px solid {sustain_col}; border-radius:6px; padding:12px 16px;">
-                    <span style="font-size:0.85em; color:#8b949e;">🌇 Sesi Penutupan (16:00 WIB)</span>
-                    <h3 style="color:{sustain_col}; margin:4px 0;">Daya Tahan Penguatan: {sustain_val}%</h3>
-                    <span style="font-size:0.82em; color:#c9d1d9;">Ketahanan terhadap aksi ambil untung (profit taking) / guyuran bandar menjelang sore.</span>
+                    <span style="font-size:0.85em; color:#8b949e;">🌇 Proksi Daya Tahan Penutupan (Candle Hijau)</span>
+                    <h3 style="color:{sustain_col}; margin:4px 0;">Peluang Close > Open: {sustain_val}%</h3>
+                    <span style="font-size:0.82em; color:#c9d1d9;">Frekuensi historis harga penutupan besok berakhir di atas harga pembukaannya sendiri pada kondisi serupa.</span>
                 </div>
                 """, unsafe_allow_html=True
             )
 
-        # ── 1C. Filter Makro IHSG Bar ─────────────────────
+        # ── 1C. Filter Makro IHSG & Beta Riil ──────────────
+        beta_corr_txt = f", r={ihsg_inf['beta_corr']:+.2f}" if ihsg_inf.get("beta_corr") is not None else ""
         st.markdown(
             f"""
             <div style="background:rgba(255,255,255,0.03); border:1px solid #30363d; border-radius:6px; padding:10px 16px; margin-top:14px; font-size:0.88em; color:#c9d1d9;">
                 🌐 <b>Filter Makro IHSG:</b> {ihsg_inf.get('traffic_light', '🟡')} {ihsg_inf.get('regime_title', 'IHSG')} &nbsp;|&nbsp; 
-                <b>Sensitivitas Saham (Beta):</b> {ihsg_inf.get('beta', 1.0)} ({ihsg_inf.get('beta_label', 'Moderat')}) &nbsp;|&nbsp; 
-                <b>Pengaruh:</b> <span style="color:#e6edf3; font-weight:600;">{ihsg_inf.get('desc', '')}</span>
+                <b>Beta Riil 120H:</b> {ihsg_inf.get('beta', '-')}{beta_corr_txt} ({ihsg_inf.get('beta_label', '-')}) &nbsp;|&nbsp; 
+                <b>Efek Historis:</b> <span style="color:#e6edf3; font-weight:600;">{ihsg_inf.get('desc', '')}</span>
             </div>
             """, unsafe_allow_html=True
         )
@@ -1115,14 +1171,14 @@ with tab_forecast:
         with c_fc3:
             p_max = fc.get("proj_max", curr_p)
             up_pct = fc.get("upside_pct", 0)
-            st.metric("🟢 Target Batas Atas", f"Rp {p_max:,.0f}", f"+{up_pct}%")
-            st.caption(f"DeMark & ATR High: Rp {fc.get('demark_high', 0):,.0f}")
+            st.metric("🟢 Rentang Atas (P75)", f"Rp {p_max:,.0f}", f"+{up_pct}%")
+            st.caption(f"Persentil 75% (60H) • DeMark: Rp {fc.get('demark_high', 0):,.0f}")
 
         with c_fc4:
             p_min = fc.get("proj_min", curr_p)
             down_pct = fc.get("downside_pct", 0)
-            st.metric("🔴 Target Batas Bawah", f"Rp {p_min:,.0f}", f"-{down_pct}%", delta_color="inverse")
-            st.caption(f"DeMark & ATR Low: Rp {fc.get('demark_low', 0):,.0f}")
+            st.metric("🔴 Rentang Bawah (P25)", f"Rp {p_min:,.0f}", f"-{down_pct}%", delta_color="inverse")
+            st.caption(f"Persentil 25% (60H) • DeMark: Rp {fc.get('demark_low', 0):,.0f}")
 
         st.divider()
 
@@ -1203,6 +1259,48 @@ with tab_forecast:
             else:
                 for r in bear_reasons:
                     st.write(f"• {r}")
+
+        st.divider()
+
+        # ── 5B. Rapor Akurasi Walk-Forward (Uji Jujur Tanpa Bocoran Masa Depan)
+        with st.expander("📊 Rapor Akurasi Model pada Saham Ini (Walk-Forward 120 Hari Bursa Terakhir)", expanded=True):
+            st.caption("Setiap hari diuji hanya menggunakan data yang sudah tersedia pada hari tersebut, lalu dicocokkan dengan realisasi hari berikutnya.")
+            acc = evaluate_forecast_accuracy(df_raw, ticker=selected, n_days=120, min_history=100)
+            if not acc.get("available"):
+                st.info(acc.get("reason", "Data belum cukup untuk evaluasi walk-forward."))
+            else:
+                st.markdown(f"**Kesimpulan Uji ({acc['n']} hari, {acc['period']}):** {acc['verdict']}")
+                ac1, ac2, ac3, ac4 = st.columns(4)
+                up_hit_txt = f"{acc['up_hit']}%" if acc["up_hit"] is not None else "—"
+                dn_hit_txt = f"{acc['down_hit']}%" if acc["down_hit"] is not None else "—"
+                ac1.metric(
+                    "Akurasi Sinyal NAIK",
+                    up_hit_txt,
+                    f"{acc['up_calls']} sinyal (normal naik {acc['base_up_rate']}%)",
+                )
+                ac2.metric(
+                    "Akurasi Sinyal TURUN",
+                    dn_hit_txt,
+                    f"{acc['down_calls']} sinyal (normal turun {acc['base_down_rate']}%)",
+                )
+                ac3.metric(
+                    "Brier Skill vs Base Rate",
+                    f"{acc['brier_skill']:+.1f}%",
+                    f"Brier {acc['brier_model']:.3f} vs {acc['brier_base']:.3f}",
+                )
+                ac4.metric(
+                    "Harga Masuk Rentang P25–P75",
+                    f"{acc['range_coverage']}%",
+                    f"R1 tersentuh {acc['r1_touch']}% • S1 {acc['s1_touch']}%",
+                )
+                if acc.get("calibration"):
+                    df_cal = pd.DataFrame(acc["calibration"]).rename(columns={
+                        "bucket": "Kelompok Prediksi Naik",
+                        "n": "Jumlah Hari",
+                        "prediksi": "Rata-rata Prediksi (%)",
+                        "realisasi": "Realisasi Naik (%)",
+                    })
+                    st.dataframe(df_cal, width="stretch", hide_index=True)
 
         st.divider()
 
