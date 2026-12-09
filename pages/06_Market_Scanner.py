@@ -20,12 +20,14 @@ import importlib
 
 import data.idx_universe
 import data.scanner
+import data.fundamental
 import analysis.scalping
 import analysis.forecast
 import analysis.technical
 try:
     importlib.reload(data.idx_universe)
     importlib.reload(data.scanner)
+    importlib.reload(data.fundamental)
     importlib.reload(analysis.scalping)
     importlib.reload(analysis.forecast)
     importlib.reload(analysis.technical)
@@ -34,7 +36,7 @@ except Exception:
 
 from data.idx_universe import IDX_UNIVERSE, get_all_universe_tickers, get_universe_by_category
 from data.scanner import fetch_universe_ohlcv_batch, run_full_market_scan, run_historical_validation
-from analysis.ihsg import analyze_ihsg_regime
+from analysis.ihsg import analyze_ihsg_regime, get_ihsg_history
 from analysis.calculator import calculate_trade_position
 from database.models import get_watchlist, add_to_watchlist
 
@@ -108,10 +110,29 @@ st.caption("Terminal Kuantitatif Otomatis Bursa Efek Indonesia — Pisahkan deng
 @st.cache_data(ttl=600, show_spinner=False)
 def get_cached_scanner_data():
     tickers = get_all_universe_tickers()
-    dfs = fetch_universe_ohlcv_batch(tickers, period="2mo")
-    results = run_full_market_scan(dfs)
-    validation = run_historical_validation(dfs)
+    ihsg_df = get_ihsg_history()
+    dfs = fetch_universe_ohlcv_batch(tickers, period="1y")
+    results = run_full_market_scan(dfs, ihsg_df=ihsg_df)
+    validation = run_historical_validation(dfs, ihsg_df=ihsg_df)
     return dfs, results, validation, time.time()
+
+
+def fmt_adtv(val: float) -> str:
+    if not val or val <= 0:
+        return "—"
+    if val >= 1e12:
+        return f"Rp {val/1e12:.2f} T/hari"
+    if val >= 1e9:
+        return f"Rp {val/1e9:.1f} M/hari"
+    return f"Rp {val/1e6:.0f} Jt/hari"
+
+
+def rs_badge_html(rs: int) -> str:
+    if rs >= 80:
+        return f"<span class='badge-bull'>🏆 RS {rs}/99</span>"
+    if rs >= 60:
+        return f"<span class='badge-info'>💪 RS {rs}/99</span>"
+    return f"<span class='badge-neutral'>RS {rs}/99</span>"
 
 
 # ── SIDEBAR CONTROLS ──────────────────────────────────────────
@@ -134,24 +155,43 @@ with st.sidebar:
     all_sectors = sorted(list(set(s["sector"] for s in IDX_UNIVERSE)))
     selected_sector = st.selectbox("Filter Sektor:", options=["Semua Sektor"] + all_sectors)
 
+    adtv_choice = st.selectbox(
+        "Min. Likuiditas Harian (ADTV 20H):",
+        options=["Semua (Tanpa Filter)", "≥ Rp 2 Miliar/hari (Anti Saham Tidur)", "≥ Rp 5 Miliar/hari (Standar Aktif)", "≥ Rp 15 Miliar/hari (Likuid Institusional)"],
+        index=1,
+    )
+    min_adtv_idr = 0.0
+    if "2 Miliar" in adtv_choice:
+        min_adtv_idr = 2e9
+    elif "5 Miliar" in adtv_choice:
+        min_adtv_idr = 5e9
+    elif "15 Miliar" in adtv_choice:
+        min_adtv_idr = 15e9
+
+    min_rs = st.slider(
+        "Min. Relative Strength (RS vs IHSG):",
+        min_value=0, max_value=90, value=0, step=5,
+        help="Standar O'Neil/Minervini: RS ≥ 70–80 menandakan saham pemimpin pasar yang mengungguli IHSG.",
+    )
+
     st.markdown("---")
-    if st.button("🔄 Scan Ulang Pasar Sekarang", type="primary", use_container_width=True):
+    if st.button("🔄 Scan Ulang Pasar Sekarang", type="primary", width="stretch"):
         st.cache_data.clear()
         st.success("Cache dibersihkan! Memindai ulang pasar...")
         st.rerun()
 
-    st.info("💡 **Tips Institusional**: Data di-cache selama 10 menit agar akses cepat. Klik 'Scan Ulang' jika ingin data realtime terbaru.")
+    st.info("💡 **Tips Institusional**: Scanner kini memakai data 1 tahun (250 hari bursa) untuk kalibrasi T+1, MA50/150/200 Minervini, VCP, dan ranking RS vs IHSG.")
 
 
 # ── RUN SCREENING ──────────────────────────────────────────────
-with st.spinner("📡 Memindai puluhan saham BEI secara batch..."):
+with st.spinner("📡 Memindai puluhan saham BEI (data 1 tahun + RS vs IHSG + kalibrasi T+1)..."):
     dfs, scan_results, validation_results, timestamp = get_cached_scanner_data()
 
 curr_watchlist = get_watchlist()
 wl_tickers = {item["ticker"] for item in curr_watchlist}
 
 
-def filter_items(items: list) -> list:
+def filter_items(items: list, apply_rs: bool = True) -> list:
     filtered = []
     category_tickers = {s["ticker"] for s in get_universe_by_category(cat_key)} if cat_key != "ALL" else None
     for it in items:
@@ -159,6 +199,10 @@ def filter_items(items: list) -> list:
         if category_tickers is not None and t not in category_tickers:
             continue
         if selected_sector != "Semua Sektor" and it.get("sector") != selected_sector:
+            continue
+        if min_adtv_idr > 0 and it.get("adtv_idr", 0.0) < min_adtv_idr:
+            continue
+        if apply_rs and min_rs > 0 and it.get("rs_rating", 50) < min_rs:
             continue
         filtered.append(it)
     return filtered
@@ -220,6 +264,7 @@ def get_quick_tri_factor_badge(ticker: str, cmf_val: float = 0.0) -> dict:
             "grade": gr.get("grade", "C"),
             "color": gr.get("color", "#888"),
             "f_score": q.get("f_score", 0),
+            "f_score_max": q.get("f_score_max") or 9,
             "quality": q.get("quality_status", "UNKNOWN"),
             "warning": gr.get("grade") == "D",
         }
@@ -229,6 +274,7 @@ def get_quick_tri_factor_badge(ticker: str, cmf_val: float = 0.0) -> dict:
             "grade": "C",
             "color": "#f59e0b",
             "f_score": 0,
+            "f_score_max": 9,
             "quality": "UNKNOWN",
             "warning": False,
         }
@@ -273,14 +319,14 @@ scalp_data = filter_items(scan_results.get("scalping", []))
 smart_data = filter_items(scan_results.get("smart_money", []))
 swing_data = filter_items(scan_results.get("swing", []))
 forecast_data = filter_items(scan_results.get("forecast", []))
-hist_records = filter_items(validation_results.get("records", []))
+hist_records = filter_items(validation_results.get("records", []), apply_rs=False)
 
 c1, c2, c3, c4, c5 = st.columns(5)
-c1.metric("📜 Validasi Kemarin", f"{validation_results.get('win_rate', 0)}% Win", delta=f"{validation_results.get('win_count', 0)} Cuan")
+c1.metric("📜 Validasi Kemarin", f"{validation_results.get('win_rate', 0)}% Win", delta=f"Avg Close Net: {validation_results.get('avg_close_net', 0):+.2f}%")
 c2.metric("⚡ Top Scalping", f"{len(scalp_data)} Emiten", delta="Fast In-Out")
-c3.metric("🌊 Smart Money", f"{len(smart_data)} Emiten", delta="Akumulasi")
-c4.metric("🔥 Trending & Vol", f"{len(trending_data)} Emiten", delta="Surge")
-c5.metric("🔮 Proyeksi Besok", f"{len(forecast_data)} Emiten", delta="P > 52%")
+c3.metric("🌊 Smart Money", f"{len(smart_data)} Emiten", delta="Aliran Dana")
+c4.metric("🔥 Trending & RS", f"{len(trending_data)} Emiten", delta="Surge + Leader")
+c5.metric("🔮 Proyeksi Besok", f"{len(forecast_data)} Emiten", delta="Edge ≥ +2% (Terkalibrasi)")
 
 st.markdown("<hr style='margin:10px 0;'>", unsafe_allow_html=True)
 
@@ -301,14 +347,18 @@ tab_history, tab_scalping, tab_smart_money, tab_trending, tab_swing, tab_forecas
 # TAB 1: HISTORI & VALIDASI HASIL KEMARIN
 # ══════════════════════════════════════════════════════════════
 with tab_history:
-    st.subheader("📜 Rekam Jejak & Validasi: Pembuktian Sinyal Kemarin")
-    st.caption(f"Audit objektif performa sinyal kemarin ({validation_results.get('date_signal', 'T-1')}) terhadap apa yang benar-benar terjadi di pasar hari ini ({validation_results.get('date_eval', 'T')}).")
+    st.subheader("📜 Rekam Jejak & Validasi Jujur: Pembuktian Sinyal Kemarin")
+    st.caption(
+        f"Audit konservatif sinyal kemarin ({validation_results.get('date_signal', 'T-1')}) terhadap sesi hari ini ({validation_results.get('date_eval', 'T')}). "
+        f"Sudah memperhitungkan fee beli+jual BEI (0,40%), mengecek Stop Loss secara adil, dan memisahkan hari ambigu (TP & SL tersentuh bersamaan)."
+    )
 
-    m_col1, m_col2, m_col3, m_col4 = st.columns(4)
-    m_col1.metric("Tingkat Akurasi (Win Rate)", f"{validation_results.get('win_rate', 0)}%", delta="Peluang Cuan Intraday")
-    m_col2.metric("Sinyal Kasih Cuan (Win)", f"{validation_results.get('win_count', 0)} Saham", delta="High sempat naik")
-    m_col3.metric("Kena Stop Loss (Loss)", f"{validation_results.get('loss_count', 0)} Saham", delta="Disiplin Cut Loss", delta_color="inverse")
-    m_col4.metric("Rata-rata Kenaikan Puncak", f"+{validation_results.get('avg_max_gain', 0)}%", delta="Max Intraday Gain")
+    m_col1, m_col2, m_col3, m_col4, m_col5 = st.columns(5)
+    m_col1.metric("Win Rate (Konservatif)", f"{validation_results.get('win_rate', 0)}%", delta=f"{validation_results.get('win_count', 0)} / {validation_results.get('total', 0)} sinyal")
+    m_col2.metric("Rata-rata Close (Net Fee)", f"{validation_results.get('avg_close_net', 0):+.2f}%", delta="Setelah fee 0,40%")
+    m_col3.metric("Kena Stop Loss / Rugi", f"{validation_results.get('loss_count', 0)} Saham", delta="Loss riil", delta_color="inverse")
+    m_col4.metric("Volatil / Ambigu", f"{validation_results.get('ambiguous_count', 0)} Saham", delta="TP & SL kena bareng")
+    m_col5.metric("Rata-rata High Puncak", f"+{validation_results.get('avg_max_gain', 0)}%", delta="Max Intraday (Gross)")
 
     st.markdown("---")
 
@@ -341,25 +391,30 @@ with tab_history:
                     st.markdown(f"- 🏁 **Penutupan Sesi:** `Rp {p_close:,.0f}` ({row['close_gain_pct']:+.2f}%)")
 
                 with col_res:
-                    st.metric("Kenaikan Tertinggi", f"+{row['max_gain_pct']:.2f}%", f"+{gain_pts:,.0f} poin")
-                    if row["hit_tp"]:
-                        st.markdown(f"<span class='badge-bull'>🎯 TEMBUS TP Rp {p_tp:,.0f}</span>", unsafe_allow_html=True)
+                    st.metric("Close Net Fee", f"{row.get('close_net_pct', row['close_gain_pct']):+.2f}%", f"High +{row['max_gain_pct']:.2f}%")
+                    if row["hit_tp"] and row["hit_sl"]:
+                        st.markdown("<span class='badge-warn'>⚠️ TP & SL KENA</span>", unsafe_allow_html=True)
                     elif row["hit_sl"]:
                         st.markdown("<span class='badge-loss'>🛑 KENA SL</span>", unsafe_allow_html=True)
+                    elif row["hit_tp"]:
+                        st.markdown(f"<span class='badge-bull'>🎯 TEMBUS TP Rp {p_tp:,.0f}</span>", unsafe_allow_html=True)
                     else:
-                        st.markdown("<span class='badge-neutral'>🟡 RUNNING</span>", unsafe_allow_html=True)
+                        st.markdown("<span class='badge-neutral'>🟡 DI RENTANG</span>", unsafe_allow_html=True)
 
                 with col_badge:
                     st.write("")
                     if row["badge_type"] == "WIN":
                         st.markdown(f"<span class='badge-bull'>{row['outcome']}</span>", unsafe_allow_html=True)
-                        st.caption("Peluang take profit tercapai di sesi bursa.")
+                        st.caption("Cuan bersih di atas fee broker.")
                     elif row["badge_type"] == "LOSS":
                         st.markdown(f"<span class='badge-loss'>{row['outcome']}</span>", unsafe_allow_html=True)
-                        st.caption("Harga jebol batas bawah toleransi.")
+                        st.caption("Jebol Stop Loss atau tutup rugi.")
+                    elif row["badge_type"] == "AMBIGUOUS":
+                        st.markdown(f"<span class='badge-warn'>{row['outcome']}</span>", unsafe_allow_html=True)
+                        st.caption("TP & SL tersentuh di hari sama (tidak dihitung WIN).")
                     else:
                         st.markdown(f"<span class='badge-neutral'>{row['outcome']}</span>", unsafe_allow_html=True)
-                        st.caption("Harga bergerak mendatar.")
+                        st.caption("Mendatar / impas biaya transaksi.")
 
 
 # ══════════════════════════════════════════════════════════════
@@ -380,6 +435,7 @@ with tab_scalping:
                 with col_info:
                     st.markdown(f"### **{t}** — {row['name']}")
                     st.markdown(f"🏷️ `{row['sector']}` | **Harga Running:** `Rp {row['price']:,.0f}` ({row['change_pct']:+.2f}%)")
+                    st.markdown(f"💧 **Likuiditas:** `{fmt_adtv(row.get('adtv_idr', 0))}` &nbsp;|&nbsp; {rs_badge_html(row.get('rs_rating', 50))}", unsafe_allow_html=True)
                     st.markdown(f"🎯 **Setup:** `{row['setup_name']}`")
 
                     # Institutional Tri-Factor Grade & F-Score
@@ -388,7 +444,7 @@ with tab_scalping:
                     st.markdown(
                         f"<div style='margin-bottom:6px;'>"
                         f"<span style='background:{tf_col}22; color:{tf_col}; border:1px solid {tf_col}; padding:2px 8px; border-radius:6px; font-size:0.8rem; font-weight:700;'>{tf_meta['badge']}</span> "
-                        f"<span style='color:#8b949e; font-size:0.8rem; margin-left:4px;'>F-Score: {tf_meta['f_score']}/9</span>"
+                        f"<span style='color:#8b949e; font-size:0.8rem; margin-left:4px;'>F-Score: {tf_meta['f_score']}/{tf_meta.get('f_score_max', 9)}</span>"
                         f"</div>",
                         unsafe_allow_html=True
                     )
@@ -407,11 +463,11 @@ with tab_scalping:
                     st.markdown(f"- 🎯 **Take Profit (+{row['reward_pct']}%):** `Rp {row['take_profit']:,.0f}`")
                     st.markdown(f"- 🛑 **Stop Loss Ketat (-{row['risk_pct']}%):** `Rp {row['stop_loss']:,.0f}`")
                     
-                    # Indikator Akumulasi & Buffer Area Bawah
-                    acc_pct = row.get('prob_accum', 60.0)
+                    # Indikator Aliran Dana & Buffer Area Bawah
+                    acc_pct = row.get('flow_score', row.get('prob_accum', 50))
                     acc_color = "#22c55e" if acc_pct >= 65 else ("#eab308" if acc_pct >= 50 else "#ef4444")
-                    st.markdown(f"**⚡ Probabilitas Akumulasi:** <span style='color:{acc_color}; font-weight:700;'>{acc_pct}%</span>", unsafe_allow_html=True)
-                    st.markdown(f"🛡️ **Buffer Jarak ke Stop Loss:** `+{row.get('buffer_sl_pct', 0):.1f}%` *(Menghindari Area Bawah)*")
+                    st.markdown(f"**⚡ Skor Aliran Dana:** <span style='color:{acc_color}; font-weight:700;'>{acc_pct} / 100</span> *(CMF + CLV + Vol)*", unsafe_allow_html=True)
+                    st.markdown(f"🛡️ **Buffer Jarak ke Stop Loss:** `+{row.get('buffer_sl_pct', 0):.1f}%` *(Fraksi harga BEI)*")
 
                 with col_chart:
                     # Visualisasi Grafik Garis Pesanan (Take Profit, Entry, Stop Loss, Current Price)
@@ -458,15 +514,15 @@ with tab_scalping:
                             zeroline=False,
                         ),
                     )
-                    st.plotly_chart(fig_order, use_container_width=True, key=f"chart_ord_{t}_{idx}")
+                    st.plotly_chart(fig_order, width="stretch", key=f"chart_ord_{t}_{idx}")
 
                 with col_act:
                     st.write("")
                     st.metric("R:R Ratio", row["rr_ratio"])
                     if t in wl_tickers:
-                        st.button("✅ Watchlist", key=f"wl_sc_{t}_{idx}", disabled=True, use_container_width=True)
+                        st.button("✅ Watchlist", key=f"wl_sc_{t}_{idx}", disabled=True, width="stretch")
                     else:
-                        if st.button("➕ Watchlist", key=f"wl_sc_{t}_{idx}", use_container_width=True):
+                        if st.button("➕ Watchlist", key=f"wl_sc_{t}_{idx}", width="stretch"):
                             add_to_watchlist(t, row["name"], row["sector"])
                             st.success(f"{t} ditambahkan!")
                             st.rerun()
@@ -493,6 +549,7 @@ with tab_smart_money:
                 with col_info:
                     st.markdown(f"### **{t}** — {row['name']}")
                     st.markdown(f"🏷️ `{row['sector']}` | **Harga:** `Rp {row['price']:,.0f}` ({row['change_pct']:+.2f}%)")
+                    st.markdown(f"💧 **Likuiditas:** `{fmt_adtv(row.get('adtv_idr', 0))}` &nbsp;|&nbsp; {rs_badge_html(row.get('rs_rating', 50))}", unsafe_allow_html=True)
                     st.markdown(f"Status: **{row['tier']}**")
 
                     # Institutional Tri-Factor Grade & F-Score
@@ -501,7 +558,7 @@ with tab_smart_money:
                     st.markdown(
                         f"<div style='margin-bottom:6px;'>"
                         f"<span style='background:{tf_col}22; color:{tf_col}; border:1px solid {tf_col}; padding:2px 8px; border-radius:6px; font-size:0.8rem; font-weight:700;'>{tf_meta['badge']}</span> "
-                        f"<span style='color:#8b949e; font-size:0.8rem; margin-left:4px;'>F-Score: {tf_meta['f_score']}/9</span>"
+                        f"<span style='color:#8b949e; font-size:0.8rem; margin-left:4px;'>F-Score: {tf_meta['f_score']}/{tf_meta.get('f_score_max', 9)}</span>"
                         f"</div>",
                         unsafe_allow_html=True
                     )
@@ -512,10 +569,10 @@ with tab_smart_money:
 
                 with col_acc:
                     st.markdown("**📊 Indikator Aliran Uang Institusi:**")
-                    st.markdown(f"- ⚡ **Probabilitas Akumulasi:** <span style='color:#22c55e; font-weight:800; font-size:1.15rem;'>{row['prob_accum']}%</span>", unsafe_allow_html=True)
-                    st.markdown(f"- 🌊 **Chaikin Money Flow (CMF):** `+{row['cmf_val']:.3f}` *(Positif = Inflow)*")
+                    st.markdown(f"- ⚡ **Skor Aliran Dana:** <span style='color:#22c55e; font-weight:800; font-size:1.15rem;'>{row.get('flow_score', row['prob_accum'])} / 100</span>", unsafe_allow_html=True)
+                    st.markdown(f"- 🌊 **Chaikin Money Flow (CMF):** `{row['cmf_val']:+.3f}` *(Positif = Inflow)*")
                     st.markdown(f"- 📈 **Lonjakan Volume:** `{row['vol_ratio']}x` lipat rata-rata")
-                    st.caption("Titik masuk paling aman saat Smart Money sedang akumulasi di harga bawah.")
+                    st.caption("Skor gabungan CMF, CLV, lonjakan volume, dan divergensi OBV (bukan probabilitas arah).")
 
                 with col_chart:
                     p_curr = float(row['price'])
@@ -529,15 +586,15 @@ with tab_smart_money:
                     fig_order.add_trace(go.Scatter(x=[0, 10], y=[p_sl, p_sl], mode="lines", line=dict(color="#ef4444", width=2.5), name="SL"))
                     fig_order.add_trace(go.Scatter(x=[5], y=[p_curr], mode="markers+text", marker=dict(size=12, color="#ffffff", line=dict(width=2, color="#eab308")), text=[f"Live: {p_curr:,.0f}"], textposition="middle right"))
                     fig_order.update_layout(template="plotly_dark", height=165, margin=dict(l=5, r=10, t=10, b=10), showlegend=False, xaxis=dict(showgrid=False, showticklabels=False), yaxis=dict(showgrid=True, tickvals=[p_sl, p_entry, p_tp], ticktext=[f"🛑 SL {p_sl:,.0f}", f"🟢 {p_entry:,.0f}", f"🎯 TP {p_tp:,.0f}"]))
-                    st.plotly_chart(fig_order, use_container_width=True, key=f"sm_chart_{t}_{idx}")
+                    st.plotly_chart(fig_order, width="stretch", key=f"sm_chart_{t}_{idx}")
 
                 with col_act:
                     st.write("")
                     st.metric("R:R Ratio", row["rr_ratio"])
                     if t in wl_tickers:
-                        st.button("✅ Watchlist", key=f"wl_sm_{t}_{idx}", disabled=True, use_container_width=True)
+                        st.button("✅ Watchlist", key=f"wl_sm_{t}_{idx}", disabled=True, width="stretch")
                     else:
-                        if st.button("➕ Watchlist", key=f"wl_sm_{t}_{idx}", use_container_width=True):
+                        if st.button("➕ Watchlist", key=f"wl_sm_{t}_{idx}", width="stretch"):
                             add_to_watchlist(t, row["name"], row["sector"])
                             st.success(f"{t} ditambahkan!")
                             st.rerun()
@@ -565,6 +622,7 @@ with tab_trending:
                 with col_info:
                     st.markdown(f"### **{t}** — {row['name']}")
                     st.markdown(f"🏷️ **Sektor:** `{row['sector']}` | **Harga:** `Rp {row['price']:,.0f}` ({row['change_pct']:+.2f}%)")
+                    st.markdown(f"💧 **Likuiditas:** `{fmt_adtv(row.get('adtv_idr', 0))}` &nbsp;|&nbsp; {rs_badge_html(row.get('rs_rating', 50))} &nbsp;|&nbsp; **52W High:** `{row.get('dist_52w_pct', 0):+.1f}%`", unsafe_allow_html=True)
                     st.markdown(f"💡 **Analisis:** *{row['reason']}*")
                 
                 with col_vol:
@@ -581,9 +639,9 @@ with tab_trending:
                 with col_act:
                     st.write("")
                     if t in wl_tickers:
-                        st.button("✅ Ada di Watchlist", key=f"wl_tr_{t}_{idx}", disabled=True, use_container_width=True)
+                        st.button("✅ Ada di Watchlist", key=f"wl_tr_{t}_{idx}", disabled=True, width="stretch")
                     else:
-                        if st.button("➕ Tambah Watchlist", key=f"wl_tr_{t}_{idx}", use_container_width=True):
+                        if st.button("➕ Tambah Watchlist", key=f"wl_tr_{t}_{idx}", width="stretch"):
                             add_to_watchlist(t, row["name"], row["sector"])
                             st.success(f"{t} ditambahkan!")
                             st.rerun()
@@ -593,11 +651,11 @@ with tab_trending:
 # TAB 4: TOP SWING TRADING
 # ══════════════════════════════════════════════════════════════
 with tab_swing:
-    st.subheader("🌊 Top Swing Trading — Tren Kuat & Pullback Sehat")
-    st.caption("Saham dalam fase Stage 2 Uptrend yang terkoreksi sehat mendekati support Moving Average (MA20), menawarkan rasio Risk-Reward prima (min 1:2).")
+    st.subheader("🌊 Top Swing Trading — Minervini Stage 2 + VCP + RS Leader")
+    st.caption("Standar institusional Mark Minervini & William O'Neil: struktur Stage 2 Uptrend (Close > MA50 ≥ MA150 ≥ MA200), keunggulan Relative Strength vs IHSG, dan penyempitan volatilitas (VCP Tightness) dengan SL berbasis ATR & fraksi BEI.")
 
     if not swing_data:
-        st.info("Belum ada setup swing trading yang memenuhi kriteria pullback sehat saat ini.")
+        st.info("Belum ada setup swing trading yang memenuhi kriteria Minervini/VCP pada filter saat ini.")
     else:
         for idx, row in enumerate(swing_data):
             t = row["ticker"]
@@ -607,28 +665,34 @@ with tab_swing:
                 with col_info:
                     st.markdown(f"### **{t}** — {row['name']}")
                     st.markdown(f"🏷️ **Sektor:** `{row['sector']}` | **Harga:** `Rp {row['price']:,.0f}` ({row['change_pct']:+.2f}%)")
+                    badges_sw = [rs_badge_html(row.get("rs_rating", 50))]
+                    if row.get("is_stage2"):
+                        badges_sw.append("<span class='badge-bull'>📈 STAGE 2</span>")
+                    if row.get("is_vcp"):
+                        badges_sw.append(f"<span class='badge-info'>🎯 VCP {row.get('vcp_ratio', 0):.2f}x</span>")
+                    st.markdown(f"💧 `{fmt_adtv(row.get('adtv_idr', 0))}` &nbsp; {' '.join(badges_sw)}", unsafe_allow_html=True)
 
-                    # Institutional Tri-Factor Grade & F-Score
-                    tf_meta = get_quick_tri_factor_badge(t, 0.05)
+                    # Institutional Tri-Factor Grade & F-Score (pakai CMF riil!)
+                    tf_meta = get_quick_tri_factor_badge(t, row.get("cmf_val", 0.0))
                     tf_col = tf_meta["color"]
                     st.markdown(
-                        f"<div style='margin-bottom:6px;'>"
+                        f"<div style='margin:6px 0;'>"
                         f"<span style='background:{tf_col}22; color:{tf_col}; border:1px solid {tf_col}; padding:2px 8px; border-radius:6px; font-size:0.8rem; font-weight:700;'>{tf_meta['badge']}</span> "
-                        f"<span style='color:#8b949e; font-size:0.8rem; margin-left:4px;'>F-Score: {tf_meta['f_score']}/9</span>"
+                        f"<span style='color:#8b949e; font-size:0.8rem; margin-left:4px;'>F-Score: {tf_meta['f_score']}/{tf_meta.get('f_score_max', 9)}</span>"
                         f"</div>",
                         unsafe_allow_html=True
                     )
                     if tf_meta["warning"]:
-                        st.markdown("<span style='color:#ef4444; font-size:0.8rem; font-weight:bold;'>⚠️ Fundamental Berisiko untuk Swing!</span>", unsafe_allow_html=True)
+                        st.markdown("<span style='color:#ef4444; font-size:0.8rem; font-weight:bold;'>⚠️ Fundamental Grade D — Dilarang Hold Swing!</span>", unsafe_allow_html=True)
 
                     st.markdown(f"📊 **Konfirmasi:** *{row['setup']}*")
-                    st.markdown(f"📍 **Jarak ke MA20:** `{row['dist_ma20']:+.1f}%`")
+                    st.markdown(f"📍 **Jarak MA20:** `{row['dist_ma20']:+.1f}%` &nbsp;|&nbsp; **52W High:** `{row.get('dist_52w_pct', 0):+.1f}%`")
 
                 with col_plan:
-                    st.markdown("**Rencana Trading (Swing 3-10 Hari):**")
+                    st.markdown("**Rencana Trading (Swing 3-10 Hari, Fraksi BEI):**")
                     st.markdown(f"- 🟢 **Buy Area:** `Rp {row['entry']:,.0f}`")
                     st.markdown(f"- 🎯 **Target Profit (+{row['tp_pct']}%):** `Rp {row['take_profit']:,.0f}`")
-                    st.markdown(f"- 🛑 **Stop Loss Proteksi (-{row['sl_pct']}%):** `Rp {row['stop_loss']:,.0f}`")
+                    st.markdown(f"- 🛑 **Stop Loss ATR (-{row['sl_pct']}%):** `Rp {row['stop_loss']:,.0f}`")
 
                 with col_stat:
                     st.metric("Swing Score", f"{row['swing_score']} / 100")
@@ -637,9 +701,9 @@ with tab_swing:
                 with col_act:
                     st.write("")
                     if t in wl_tickers:
-                        st.button("✅ Ada di Watchlist", key=f"wl_sw_{t}_{idx}", disabled=True, use_container_width=True)
+                        st.button("✅ Ada di Watchlist", key=f"wl_sw_{t}_{idx}", disabled=True, width="stretch")
                     else:
-                        if st.button("➕ Tambah Watchlist", key=f"wl_sw_{t}_{idx}", use_container_width=True):
+                        if st.button("➕ Tambah Watchlist", key=f"wl_sw_{t}_{idx}", width="stretch"):
                             add_to_watchlist(t, row["name"], row["sector"])
                             st.success(f"{t} ditambahkan!")
                             st.rerun()
@@ -652,38 +716,43 @@ with tab_swing:
 # TAB 6: PROYEKSI ESOK HARI (T+1)
 # ══════════════════════════════════════════════════════════════
 with tab_forecast:
-    st.subheader("🔮 Saham dengan Probabilitas Menguat Tertinggi Besok")
-    st.caption("Hasil perhitungan model probabilitas arah T+1 (Stochastic momentum, closing range strength, candle body, & volume confirmation).")
+    st.subheader("🔮 Saham dengan Keunggulan Probabilitas Naik Besok (Terkalibrasi 1 Tahun)")
+    st.caption("Diurutkan berdasarkan keunggulan (Edge) probabilitas naik T+1 dibanding base rate normal saham tersebut, menggunakan kalibrasi empiris kNN + rezim IHSG + rentang P25–P75 fraksi BEI.")
 
     if not forecast_data:
-        st.info("Belum ada saham dengan probabilitas naik di atas 52% saat ini.")
+        st.info("Belum ada saham dengan keunggulan probabilitas naik (Edge ≥ +2%) pada filter saat ini.")
     else:
         for idx, row in enumerate(forecast_data):
             t = row["ticker"]
             with st.container(border=True):
-                col_info, col_prob, col_range, col_act = st.columns([3, 2, 3, 2])
+                col_info, col_prob, col_range, col_act = st.columns([3, 2.5, 3, 1.5])
                 
                 with col_info:
                     st.markdown(f"### **{t}** — {row['name']}")
-                    st.markdown(f"🏷️ **Sektor:** `{row['sector']}` | **Harga:** `Rp {row['price']:,.0f}` ({row['change_pct']:+.2f}%)")
-                    st.markdown(f"💡 **Katalis Teknis:** *{row['reasons']}*")
+                    st.markdown(f"🏷️ `{row['sector']}` | **Harga:** `Rp {row['price']:,.0f}` ({row['change_pct']:+.2f}%)")
+                    st.markdown(f"💧 `{fmt_adtv(row.get('adtv_idr', 0))}` &nbsp;|&nbsp; {rs_badge_html(row.get('rs_rating', 50))} &nbsp;|&nbsp; **Beta:** `{row.get('beta', '-')}`", unsafe_allow_html=True)
+                    st.markdown(f"💡 **Katalis:** *{row['reasons']}*")
+                    if row.get("tactic"):
+                        st.caption(f"📋 {row['tactic']}")
 
                 with col_prob:
-                    st.metric("Probabilitas Naik (T+1)", f"{row['prob_up']}%")
+                    edge_u = row.get("edge_up", 0)
+                    st.metric("Peluang Naik (T+1)", f"{row['prob_up']}%", f"{edge_u:+d}% vs normal ({row.get('base_up', row['prob_up'])}%)")
+                    st.caption(f"🟢 {row['prob_up']}% | ⚪ {row.get('prob_flat', 0)}% | 🔴 {row['prob_down']}% • Keyakinan: **{row.get('confidence', '-')}**")
                     st.progress(row["prob_up"] / 100.0)
 
                 with col_range:
-                    st.markdown("**Estimasi Rentang Esok Hari:**")
-                    st.markdown(f"- 🔼 **Ekspektasi High:** `Rp {row['est_high']:,.0f}`")
+                    st.markdown("**Estimasi Rentang P25–P75 (Fraksi BEI):**")
+                    st.markdown(f"- 🔼 **Rentang Atas (P75):** `Rp {row['est_high']:,.0f}` (+{row.get('upside_pct', 0)}%)")
                     st.markdown(f"- 📍 **Pivot Penentu:** `Rp {row['pivot']:,.0f}`")
-                    st.markdown(f"- 🔻 **Batas Bawah:** `Rp {row['est_low']:,.0f}`")
+                    st.markdown(f"- 🔻 **Rentang Bawah (P25):** `Rp {row['est_low']:,.0f}` (-{row.get('downside_pct', 0)}%)")
 
                 with col_act:
                     st.write("")
                     if t in wl_tickers:
-                        st.button("✅ Ada di Watchlist", key=f"wl_fc_{t}_{idx}", disabled=True, use_container_width=True)
+                        st.button("✅ Watchlist", key=f"wl_fc_{t}_{idx}", disabled=True, width="stretch")
                     else:
-                        if st.button("➕ Tambah Watchlist", key=f"wl_fc_{t}_{idx}", use_container_width=True):
+                        if st.button("➕ Watchlist", key=f"wl_fc_{t}_{idx}", width="stretch"):
                             add_to_watchlist(t, row["name"], row["sector"])
                             st.success(f"{t} ditambahkan!")
                             st.rerun()
