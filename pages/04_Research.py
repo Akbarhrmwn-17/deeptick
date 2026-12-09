@@ -11,10 +11,12 @@ from data.fetcher import fetch_price_history, get_price_df_from_db, fetch_fundam
 from data.fundamental import get_all_fundamental
 from database.models import upsert_fundamental
 import importlib
+import data.fundamental
 import analysis.technical
 import analysis.calculator
 import analysis.forecast
 try:
+    importlib.reload(data.fundamental)
     importlib.reload(analysis.technical)
     importlib.reload(analysis.calculator)
     importlib.reload(analysis.forecast)
@@ -427,6 +429,9 @@ with tab_fund:
 
     with st.spinner("Menganalisis Laporan Keuangan Kuartalan & Skor Forensik..."):
         q_fund = fetch_quarterly_financials(selected)
+        if not q_fund.get("available"):
+            # Coba paksa tarik ulang tanpa cache sekali lagi
+            q_fund = fetch_quarterly_financials(selected, use_cache=False)
         grade_info = classify_tri_factor_grade(selected, q_fund, cmf_value=cmf_val)
 
     # 1. Tri-Factor Institutional Grade Banner

@@ -302,7 +302,55 @@ def normalized_f_score(q: Dict) -> int:
 
 
 _QUARTERLY_CACHE = {}
-_CACHE_TTL_SEC = 3600 * 6  # 6 jam TTL karena laporan kuartalan dirilis 3 bulan sekali
+_CACHE_TTL_SEC = 3600 * 6       # 6 jam TTL di memori
+_DB_CACHE_TTL_SEC = 3600 * 24   # 24 jam TTL di SQLite (lapkeu rilis 3 bulan sekali)
+
+
+def _ensure_quarterly_table(conn) -> None:
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS quarterly_cache (
+               ticker TEXT PRIMARY KEY,
+               updated_at REAL NOT NULL,
+               payload TEXT NOT NULL
+           )"""
+    )
+
+
+def _load_quarterly_db(ticker: str):
+    """Baca snapshot laporan keuangan kuartalan dari SQLite lokal."""
+    import json
+    try:
+        from database.db import get_connection
+        conn = get_connection()
+        _ensure_quarterly_table(conn)
+        row = conn.execute(
+            "SELECT updated_at, payload FROM quarterly_cache WHERE ticker=?",
+            (ticker.upper(),),
+        ).fetchone()
+        conn.close()
+        if not row:
+            return None, 0.0
+        return json.loads(row["payload"]), float(row["updated_at"])
+    except Exception:
+        return None, 0.0
+
+
+def _save_quarterly_db(ticker: str, payload: Dict, ts: float) -> None:
+    import json
+    if not payload or not payload.get("available"):
+        return
+    try:
+        from database.db import get_connection
+        conn = get_connection()
+        _ensure_quarterly_table(conn)
+        conn.execute(
+            "INSERT OR REPLACE INTO quarterly_cache(ticker, updated_at, payload) VALUES (?, ?, ?)",
+            (ticker.upper(), ts, json.dumps(payload)),
+        )
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        print(f"[Fundamental] Gagal simpan cache lapkeu {ticker} ke DB: {e}")
 
 
 def fetch_quarterly_financials(ticker: str, use_cache: bool = True) -> Dict:
@@ -310,6 +358,7 @@ def fetch_quarterly_financials(ticker: str, use_cache: bool = True) -> Dict:
     Ekstraksi Laporan Keuangan Kuartalan (Income Statement, Balance Sheet, Cash Flow),
     menghitung pertumbuhan YoY/QoQ, Kualitas Laba (OCF vs Net Income),
     serta Piotroski F-Score (0 - 9).
+    Dilengkapi persistent cache SQLite & anti-negative-caching agar tahan rate-limit Yahoo Finance.
     """
     import yfinance as yf
     import pandas as pd
@@ -322,8 +371,13 @@ def fetch_quarterly_financials(ticker: str, use_cache: bool = True) -> Dict:
 
     if use_cache and cache_key in _QUARTERLY_CACHE:
         cached_time, cached_val = _QUARTERLY_CACHE[cache_key]
-        if now - cached_time < _CACHE_TTL_SEC:
+        if cached_val.get("available") and (now - cached_time < _CACHE_TTL_SEC):
             return cached_val
+
+    db_cached, db_ts = _load_quarterly_db(clean_t)
+    if use_cache and db_cached and db_cached.get("available") and (now - db_ts < _DB_CACHE_TTL_SEC):
+        _QUARTERLY_CACHE[cache_key] = (db_ts, db_cached)
+        return db_cached
 
     yf_symbol = f"{clean_t}{YF_SUFFIX}"
     empty_result = {
@@ -344,7 +398,7 @@ def fetch_quarterly_financials(ticker: str, use_cache: bool = True) -> Dict:
         "historical_quarters": [],
     }
 
-    try:
+    def _fetch_once():
         t_obj = yf.Ticker(yf_symbol)
         inc = t_obj.quarterly_income_stmt
         bs = t_obj.quarterly_balance_sheet
@@ -365,10 +419,8 @@ def fetch_quarterly_financials(ticker: str, use_cache: bool = True) -> Dict:
             roa_val = info.get("returnOnAssets")
             cr_val = info.get("currentRatio")
             der_val = info.get("debtToEquity")
-            gm_val = info.get("grossMargins")
 
             if rev_val is not None or ni_val is not None or ocf_val is not None:
-                # Bukan Piotroski asli (tidak ada data pembanding tahun lalu) → Skor Kesehatan Sederhana
                 f_crit = {
                     "ROA Positif": None if roa_val is None else bool(roa_val > 0),
                     "Arus Kas Operasional Positif": None if ocf_val is None else bool(ocf_val > 0),
@@ -391,7 +443,7 @@ def fetch_quarterly_financials(ticker: str, use_cache: bool = True) -> Dict:
                     q_stat = "ACCRUAL_WARNING"
                     q_str = "WASPADA: Laba Didorong Akrual / Piutang Belum Cair"
 
-                fallback_res = {
+                return {
                     "available": True,
                     "ticker": clean_t,
                     "latest_quarter": "TTM / Berjalan (Papan Akselerasi / IPO Baru)",
@@ -410,83 +462,32 @@ def fetch_quarterly_financials(ticker: str, use_cache: bool = True) -> Dict:
                     "quality_status": q_stat,
                     "historical_quarters": [],
                 }
-                _QUARTERLY_CACHE[cache_key] = (now, fallback_res)
-                return fallback_res
-
-            _QUARTERLY_CACHE[cache_key] = (now, empty_result)
-            return empty_result
-
-        def _get_row(df, candidate_list):
-            if df is None or df.empty:
-                return None
-            # 1. Exact match
-            for c in candidate_list:
-                for idx in df.index:
-                    if str(idx).strip().lower() == c.strip().lower():
-                        return df.loc[idx]
-            # 2. Substring match
-            for c in candidate_list:
-                for idx in df.index:
-                    idx_clean = str(idx).strip().lower()
-                    if c.strip().lower() in idx_clean:
-                        if "non" in idx_clean and "non" not in c.strip().lower():
-                            continue
-                        return df.loc[idx]
             return None
 
-        rev_row = _get_row(inc, ["Total Revenue", "Operating Revenue", "Net Interest Income", "Interest Income"])
-        net_inc_row = _get_row(inc, ["Net Income Common Stockholders", "Net Income", "Net Income From Continuing Operation Net Minority Interest"])
-        gross_row = _get_row(inc, ["Gross Profit", "Net Interest Income"])
-        ocf_row = _get_row(cf, ["Operating Cash Flow", "Cash Flowsfromusedin Operating Activities Direct", "Cash Flow From Continuing Operating Activities"])
-        assets_row = _get_row(bs, ["Total Assets"])
-        debt_row = _get_row(bs, ["Total Debt", "Long Term Debt", "Total Liabilities Net Minority Interest"])
-        ca_row = _get_row(bs, ["Current Assets"])
-        cl_row = _get_row(bs, ["Current Liabilities"])
-        shares_row = _get_row(bs, ["Ordinary Shares Number", "Share Issued"])
+        rev_row = _fs_row(inc, ["Total Revenue", "Operating Revenue", "Net Interest Income", "Interest Income"])
+        net_inc_row = _fs_row(inc, ["Net Income Common Stockholders", "Net Income", "Net Income From Continuing Operation Net Minority Interest"])
+        ocf_row = _fs_row(cf, ["Operating Cash Flow", "Cash Flowsfromusedin Operating Activities Direct", "Cash Flow From Continuing Operating Activities"])
 
         dates = [str(c)[:10] for c in inc.columns]
+        rev_0 = _fs_val(rev_row, 0)
+        rev_1 = _fs_val(rev_row, 1) if len(inc.columns) > 1 else None
+        rev_yoy = _fs_val(rev_row, 4) if len(inc.columns) > 4 else None
 
-        def _safe_val(series, idx=0):
-            if series is None:
-                return None
-            try:
-                if idx < len(series):
-                    val = series.iloc[idx]
-                    if pd.isna(val):
-                        return None
-                    return float(val)
-                return None
-            except Exception:
-                return None
+        ni_0 = _fs_val(net_inc_row, 0)
+        ni_1 = _fs_val(net_inc_row, 1) if len(inc.columns) > 1 else None
+        ni_yoy = _fs_val(net_inc_row, 4) if len(inc.columns) > 4 else None
+        ocf_0 = _fs_val(ocf_row, 0)
 
-        rev_0 = _safe_val(rev_row, 0)
-        rev_1 = _safe_val(rev_row, 1) if len(inc.columns) > 1 else None
-        rev_yoy = _safe_val(rev_row, 4) if len(inc.columns) > 4 else None
-
-        ni_0 = _safe_val(net_inc_row, 0)
-        ni_1 = _safe_val(net_inc_row, 1) if len(inc.columns) > 1 else None
-        ni_yoy = _safe_val(net_inc_row, 4) if len(inc.columns) > 4 else None
-
-        ocf_0 = _safe_val(ocf_row, 0)
-        assets_0 = _safe_val(assets_row, 0)
-        assets_1 = _safe_val(assets_row, 1) if bs is not None and len(bs.columns) > 1 else None
-        debt_0 = _safe_val(debt_row, 0)
-        debt_1 = _safe_val(debt_row, 1) if bs is not None and len(bs.columns) > 1 else None
-
-        # Growth metrics
         rev_yoy_pct = round(((rev_0 - rev_yoy) / abs(rev_yoy)) * 100, 2) if rev_0 and rev_yoy and rev_yoy != 0 else None
         rev_qoq_pct = round(((rev_0 - rev_1) / abs(rev_1)) * 100, 2) if rev_0 and rev_1 and rev_1 != 0 else None
-
         ni_yoy_pct = round(((ni_0 - ni_yoy) / abs(ni_yoy)) * 100, 2) if ni_0 and ni_yoy and ni_yoy != 0 else None
         ni_qoq_pct = round(((ni_0 - ni_1) / abs(ni_1)) * 100, 2) if ni_0 and ni_1 and ni_1 != 0 else None
 
-        # Piotroski F-Score (definisi asli: tahun ini vs tahun lalu)
         pio = _best_piotroski(t_obj, inc, bs, cf)
         f_criteria = pio["f_criteria"]
         f_score = pio["f_score"]
         cfo_gt_ni = bool(ocf_0 is not None and ni_0 is not None and ocf_0 > ni_0)
 
-        # Quality status
         if ocf_0 is not None and ocf_0 < 0:
             quality_status = "NEGATIVE_CFO"
             quality_str = "BAHAYA: Arus Kas Operasional Negatif (Bakar Uang)"
@@ -497,7 +498,6 @@ def fetch_quarterly_financials(ticker: str, use_cache: bool = True) -> Dict:
             quality_status = "ACCRUAL_WARNING"
             quality_str = "WASPADA: Laba Didorong Akrual / Piutang Belum Cair"
 
-        # Historical quarterly series (chronological for charts)
         hist_cols = list(inc.columns)[:6]
         hist_cols.reverse()
         historical_quarters = []
@@ -513,7 +513,7 @@ def fetch_quarterly_financials(ticker: str, use_cache: bool = True) -> Dict:
                 "operating_cash_flow": ocf_v,
             })
 
-        result = {
+        return {
             "available": True,
             "ticker": clean_t,
             "latest_quarter": dates[0] if dates else "-",
@@ -533,13 +533,25 @@ def fetch_quarterly_financials(ticker: str, use_cache: bool = True) -> Dict:
             "historical_quarters": historical_quarters,
         }
 
-        _QUARTERLY_CACHE[cache_key] = (now, result)
-        return result
+    for attempt in range(2):
+        try:
+            res = _fetch_once()
+            if res and res.get("available"):
+                _QUARTERLY_CACHE[cache_key] = (now, res)
+                _save_quarterly_db(clean_t, res, now)
+                return res
+        except Exception as e:
+            print(f"[Fundamental] Attempt {attempt+1} error for {clean_t}: {e}")
+        if attempt == 0:
+            time.sleep(0.8)
 
-    except Exception as e:
-        print(f"[Fundamental] Error fetching quarterly financials for {clean_t}: {e}")
-        _QUARTERLY_CACHE[cache_key] = (now, empty_result)
-        return empty_result
+    # Jika live fetch gagal / kena rate-limit, pakai snapshot terakhir di SQLite (JANGAN cache empty_result!)
+    if db_cached and db_cached.get("available"):
+        print(f"[Fundamental] Memakai cadangan lapkeu SQLite untuk {clean_t}")
+        _QUARTERLY_CACHE[cache_key] = (now, db_cached)
+        return db_cached
+
+    return empty_result
 
 
 def classify_tri_factor_grade(ticker: str, quarterly_data: Dict, cmf_value: float = 0.0) -> Dict:
