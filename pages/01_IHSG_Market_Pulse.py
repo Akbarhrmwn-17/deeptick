@@ -23,16 +23,22 @@ import time
 
 import analysis.ihsg
 import analysis.forecast
+import analysis.global_macro
+import analysis.horizon_forecast
 from data.idx_universe import get_all_universe_tickers
 from data.scanner import fetch_universe_ohlcv_batch
 try:
     importlib.reload(analysis.ihsg)
     importlib.reload(analysis.forecast)
+    importlib.reload(analysis.global_macro)
+    importlib.reload(analysis.horizon_forecast)
 except Exception:
     pass
 
 from analysis.ihsg import analyze_ihsg_regime, fetch_ihsg_data
 from analysis.forecast import calculate_next_day_forecast
+from analysis.global_macro import fetch_global_macro_snapshot
+from analysis.horizon_forecast import calculate_multi_horizon_forecast, evaluate_horizon_accuracy
 
 st.set_page_config(page_title="IHSG Market Pulse — Saham Monitor", page_icon="🏛️", layout="wide")
 
@@ -130,14 +136,15 @@ st.markdown("<hr style='margin:15px 0;'>", unsafe_allow_html=True)
 
 
 # ── TABS LAYOUT ───────────────────────────────────────────────
-tab_today, tab_tomorrow, tab_chart, tab_structure, tab_breadth, tab_guidance, tab_calendar = st.tabs([
+tab_today, tab_tomorrow, tab_horizon, tab_chart, tab_structure, tab_breadth, tab_guidance, tab_calendar = st.tabs([
     "🎯 1. Prediksi & Tracking Hari Ini",
     "🔮 2. Proyeksi IHSG Besok (T+1)",
-    "📈 3. Grafik Teknikal IHSG",
-    "🧱 4. Struktur Level Kunci & Moving Average",
-    "🌊 5. Market Breadth (Saham Naik vs Turun)",
-    "🧭 6. Panduan Taktis Eksekusi",
-    "📅 7. Kalender Aksi Korporasi & Dividen",
+    "🔭 3. Proyeksi 1Mgg & 1Bln + Global",
+    "📈 4. Grafik Teknikal IHSG",
+    "🧱 5. Struktur Level Kunci & MA",
+    "🌊 6. Market Breadth",
+    "🧭 7. Panduan Taktis",
+    "📅 8. Kalender Dividen",
 ])
 
 
@@ -373,7 +380,160 @@ with tab_tomorrow:
         st.success(header_txt + plan_txt)
 
 # ══════════════════════════════════════════════════════════════
-# TAB 2: GRAFIK TEKNIKAL IHSG
+# TAB 3: PROYEKSI 1 MINGGU & 1 BULAN + GLOBAL MACRO RADAR
+# ══════════════════════════════════════════════════════════════
+with tab_horizon:
+    st.subheader("🔭 Proyeksi IHSG 1 Minggu & 1 Bulan + Radar Bottoming & Makro Global")
+    st.caption("Melihat mundur 5 tahun grafik IHSG (~1.200 hari bursa) dipadukan 5 pilar: Makro Global & Geopolitik, Bottoming Checklist (Follow-Through Day), Kalibrasi Historis T+5 & T+20, Seasonality Bulanan, dan Uji Backtest Walk-Forward.")
+
+    with st.spinner("📡 Memuat sensor makro global & kalibrasi 5 tahun IHSG..."):
+        g_macro = fetch_global_macro_snapshot()
+        hz_ihsg = calculate_multi_horizon_forecast("^JKSE", is_index=True, macro=g_macro)
+
+    # ── 1. Global Macro & Geopolitical Shock Radar ───────────
+    st.markdown("### 🌍 1. Radar Makro Finansial & Geopolitik Global")
+    if g_macro.get("available"):
+        gm_col = g_macro["regime_color"]
+        st.markdown(
+            f"""
+            <div style="background:{gm_col}18; border-left:6px solid {gm_col}; border-radius:8px; padding:14px 18px; margin-bottom:14px;">
+                <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap;">
+                    <div>
+                        <span style="font-size:1.1rem; font-weight:800; color:{gm_col};">{g_macro['regime_light']} {g_macro['regime_title']}</span>
+                        <p style="margin:6px 0 0 0; color:#e6edf3; font-size:0.93rem;">{g_macro['summary']}</p>
+                    </div>
+                    <div style="text-align:right;">
+                        <span style="font-size:0.8rem; color:#8b949e;">Skor Tekanan Global:</span><br/>
+                        <span style="font-size:1.5rem; font-weight:800; color:{gm_col};">{g_macro['stress_score']} / 100</span>
+                    </div>
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+        # Metric cards 7 aset global
+        g_assets = g_macro.get("assets", {})
+        sym_order = ["IDR=X", "^VIX", "^GSPC", "^TNX", "BZ=F", "GC=F", "DX-Y.NYB"]
+        avail_syms = [s for s in sym_order if s in g_assets]
+        if avail_syms:
+            cols_g = st.columns(min(4, len(avail_syms)))
+            for i_s, sym in enumerate(avail_syms):
+                a = g_assets[sym]
+                with cols_g[i_s % len(cols_g)]:
+                    val_str = f"Rp {a['price']:,.0f}" if a["unit"] == "Rp" else (f"${a['price']:,.1f}" if a["unit"] == "$" else (f"{a['price']:.2f}%" if a["unit"] == "%" else f"{a['price']:,.2f}"))
+                    inv = "inverse" if sym in ("IDR=X", "^VIX", "^TNX", "DX-Y.NYB") else "normal"
+                    st.metric(a["label"], val_str, f"5H: {a['chg_5d']:+.2f}% (1H: {a['chg_1d']:+.2f}%)", delta_color=inv)
+
+        if g_macro.get("drivers"):
+            with st.expander("📌 Pemicu Global & Peta Rotasi Sektor BEI Hari Ini", expanded=True):
+                for drv in g_macro["drivers"]:
+                    st.markdown(f"- {drv}")
+                st.markdown("**🔄 Peta Dampak ke Sektor BEI:**")
+                rot_rows = []
+                for sr in g_macro.get("sector_rotation", []):
+                    em = "🟢 DIUNTUNGKAN (Tailwind)" if sr["status"] == "TAILWIND" else ("🔴 TERTEKAN (Headwind)" if sr["status"] == "HEADWIND" else "🟡 Netral")
+                    rot_rows.append({"Sektor BEI": sr["sector"], "Dampak Global": em, "Alasan": sr["reason"]})
+                st.dataframe(pd.DataFrame(rot_rows), width="stretch", hide_index=True)
+    else:
+        st.info("Data makro global sedang tidak tersedia.")
+
+    st.divider()
+
+    # ── 2. Bottoming / Rebound Readiness Checklist ───────────
+    if not hz_ihsg.get("available"):
+        st.info(hz_ihsg.get("reason", "Data historis IHSG tidak cukup."))
+    else:
+        bt = hz_ihsg["bottoming"]
+        bt_col = bt["color"]
+        st.markdown("### 🧭 2. Radar Lantai Pasar / Kesiapan IHSG Rebound")
+        st.markdown(
+            f"""
+            <div style="background:{bt_col}18; border:2px solid {bt_col}; border-radius:10px; padding:14px 18px; margin-bottom:14px;">
+                <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap;">
+                    <div>
+                        <span style="font-size:1.15rem; font-weight:800; color:{bt_col};">{bt['stage']}</span>
+                        <p style="margin:6px 0 0 0; color:#e6edf3; font-size:0.93rem;">💡 {bt['advice']}</p>
+                    </div>
+                    <div style="text-align:right;">
+                        <span style="font-size:0.82rem; color:#8b949e;">Syarat Rebound Terpenuhi:</span><br/>
+                        <span style="font-size:1.7rem; font-weight:900; color:{bt_col};">{bt['score']} / {bt['max_score']}</span>
+                    </div>
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        for it in bt["items"]:
+            icon = "✅" if it["passed"] else "❌"
+            col_t = "#22c55e" if it["passed"] else "#ef4444"
+            st.markdown(f"{icon} **<span style='color:{col_t};'>{it['name']}</span>** — {it['detail']}", unsafe_allow_html=True)
+
+        st.divider()
+
+        # ── 3. Proyeksi 1 Minggu & 1 Bulan (Kalibrasi 5 Tahun) ─
+        st.markdown(f"### 🔭 3. Proyeksi Terkalibrasi IHSG ({hz_ihsg['history_bars']} Hari Bursa sejak {hz_ihsg['history_start']})")
+        c_h1, c_h2 = st.columns(2)
+        for col_box, hkey in [(c_h1, "1w"), (c_h2, "1m")]:
+            hdata = hz_ihsg["horizons"].get(hkey, {})
+            with col_box:
+                with st.container(border=True):
+                    if not hdata.get("available"):
+                        st.info(f"Data belum cukup untuk {hdata.get('label', hkey)}.")
+                    else:
+                        st.markdown(f"#### 📅 Horizon: {hdata['label']}")
+                        st.markdown(f"<span style='color:{hdata['bias_color']}; font-weight:800; font-size:1.05rem;'>{hdata['bias']}</span>", unsafe_allow_html=True)
+                        m1, m2 = st.columns(2)
+                        m1.metric("Peluang Naik", f"{hdata['prob_up']}%", f"{hdata['edge_up']:+d}% vs normal ({hdata['base_up']}%)")
+                        m2.metric(f"Peluang Reli ≥ +{hdata['strong_thr_pct']}%", f"{hdata['prob_strong_up']}%", f"Median: {hdata['expected_ret_pct']:+.2f}%")
+                        st.progress(hdata["prob_up"] / 100.0)
+                        st.markdown(f"- 🔼 **Skenario Atas (P85):** `{hdata['price_high']:,.1f}` ({hdata['high_pct']:+.1f}%)")
+                        st.markdown(f"- 📍 **Skenario Tengah (P50):** `{hdata['price_mid']:,.1f}` ({hdata['expected_ret_pct']:+.2f}%)")
+                        st.markdown(f"- 🔻 **Skenario Bawah (P15):** `{hdata['price_low']:,.1f}` ({hdata['low_pct']:+.1f}%)")
+                        st.markdown(f"- ⚠️ **Risiko Turun Dulu Sebelum Mantul (Median Max DD):** `{hdata['median_max_dd_pct']:+.2f}%`")
+                        st.caption(f"Dikalibrasi dari {hdata['n_similar']} pola paling mirip dalam {hdata['n_pool']} hari bursa historis.")
+
+        st.divider()
+
+        # ── 4. Seasonality Bulanan 5 Tahun ────────────────────
+        seas = hz_ihsg.get("seasonality", {})
+        if seas.get("available"):
+            st.markdown("### 📅 4. Pola Musiman Bulanan IHSG (Seasonality 5 Tahun)")
+            cm, nm = seas.get("current_month", {}), seas.get("next_month", {})
+            sc1, sc2 = st.columns(2)
+            if cm:
+                sc1.metric(f"Bulan Ini ({cm['name']})", f"{cm['win_rate']}% Hijau", f"Median Return: {cm['median_ret']:+.2f}% ({cm['n_years']} thn)")
+            if nm:
+                sc2.metric(f"Bulan Depan ({nm['name']})", f"{nm['win_rate']}% Hijau", f"Median Return: {nm['median_ret']:+.2f}% ({nm['n_years']} thn)")
+            df_s = pd.DataFrame(seas["months"])
+            fig_s = go.Figure(go.Bar(
+                x=df_s["name"],
+                y=df_s["median_ret"],
+                marker_color=["#22c55e" if v >= 0 else "#ef4444" for v in df_s["median_ret"]],
+                text=[f"{v:+.1f}% ({w:.0f}%)" for v, w in zip(df_s["median_ret"], df_s["win_rate"])],
+                textposition="outside",
+            ))
+            fig_s.update_layout(template="plotly_dark", height=250, margin=dict(l=10, r=10, t=25, b=10), yaxis_title="Median Return Bulanan (%)")
+            st.plotly_chart(fig_s, width="stretch")
+
+        # ── 5. Rapor Akurasi Walk-Forward 1W & 1M ─────────────
+        with st.expander("📊 Rapor Uji Backtest Walk-Forward IHSG (1 Minggu & 1 Bulan)", expanded=False):
+            ev5 = evaluate_horizon_accuracy("^JKSE", horizon=5, is_index=True)
+            ev20 = evaluate_horizon_accuracy("^JKSE", horizon=20, is_index=True)
+            for lbl, ev in [("1 Minggu (5 Hari Bursa)", ev5), ("1 Bulan (20 Hari Bursa)", ev20)]:
+                st.markdown(f"**{lbl}:**")
+                if not ev.get("available"):
+                    st.caption(ev.get("reason", "Data belum cukup."))
+                else:
+                    st.caption(ev["verdict"])
+                    ec1, ec2, ec3, ec4 = st.columns(4)
+                    ec1.metric("Brier Skill", f"{ev['brier_skill']:+.1f}%", f"N={ev['n_tests']} uji")
+                    ec2.metric("Hit Sinyal Rebound", f"{ev['bull_hit']}%" if ev["bull_hit"] is not None else "—", f"Base {ev['base_up']}% ({ev['bull_calls']} sinyal)")
+                    ec3.metric("Avg Return Sinyal Naik", f"{ev['bull_avg_ret']:+.2f}%" if ev["bull_avg_ret"] is not None else "—")
+                    ec4.metric("Cakupan Rentang P15–P85", f"{ev['range_coverage']}%")
+
+# ══════════════════════════════════════════════════════════════
+# TAB 4: GRAFIK TEKNIKAL IHSG
 # ══════════════════════════════════════════════════════════════
 with tab_chart:
     st.subheader("📈 Analisis Candlestick & Indikator Tren IHSG")

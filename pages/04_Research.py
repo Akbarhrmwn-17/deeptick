@@ -15,11 +15,15 @@ import data.fundamental
 import analysis.technical
 import analysis.calculator
 import analysis.forecast
+import analysis.global_macro
+import analysis.horizon_forecast
 try:
     importlib.reload(data.fundamental)
     importlib.reload(analysis.technical)
     importlib.reload(analysis.calculator)
     importlib.reload(analysis.forecast)
+    importlib.reload(analysis.global_macro)
+    importlib.reload(analysis.horizon_forecast)
 except Exception:
     pass
 
@@ -28,6 +32,8 @@ from analysis.signals import generate_signals
 from analysis.patterns import detect_patterns, find_support_resistance, get_stochrsi_signal
 from analysis.scalping import generate_scalping_signals, compute_scalping_indicators
 from analysis.forecast import calculate_next_day_forecast, evaluate_forecast_accuracy, _data_status
+from analysis.global_macro import fetch_global_macro_snapshot, get_sector_macro_impact
+from analysis.horizon_forecast import calculate_multi_horizon_forecast, evaluate_horizon_accuracy
 from analysis.calculator import calculate_trade_position, calculate_holding_exit, generate_whatsapp_trading_plan
 
 st.set_page_config(page_title="Research — Saham Monitor", page_icon="🔬", layout="wide")
@@ -77,9 +83,10 @@ fund = get_fundamental(selected)
 latest_price = get_latest_price(selected)
 
 
-tab_today, tab_forecast, tab_tech, tab_fund, tab_signal, tab_scalp, tab_pattern, tab_sr = st.tabs([
+tab_today, tab_forecast, tab_horizon, tab_tech, tab_fund, tab_signal, tab_scalp, tab_pattern, tab_sr = st.tabs([
     "🎯 Prediksi Hari Ini",
     "🔮 Proyeksi Besok",
+    "🔭 1Mgg & 1Bln",
     "📈 Teknikal",
     "📊 Fundamental",
     "🚦 Sinyal & Skor",
@@ -1487,6 +1494,133 @@ with tab_forecast:
                 note=fc.get("action_plan_tomorrow", "")
             )
             st.code(wa_text, language="markdown")
+
+
+# ════════════════════════════════════════════════════════
+# TAB PROYEKSI 1 MINGGU & 1 BULAN + RADAR BOTTOMING & GLOBAL
+# ════════════════════════════════════════════════════════
+with tab_horizon:
+    st.subheader(f"🔭 Proyeksi 1 Minggu & 1 Bulan + Radar Rebound: {selected}")
+    st.caption("Melihat mundur 5 tahun grafik emiten ini dipadukan 5 pilar: Dampak Makro Global Sektor, Radar Bottoming/Rebound, Kalibrasi Historis T+5 & T+20, Seasonality Bulanan, dan Uji Backtest Walk-Forward.")
+
+    with st.spinner(f"📡 Memuat riwayat 5 tahun {selected} & sensor makro global..."):
+        g_macro_st = fetch_global_macro_snapshot()
+        sec_name = stock_info.get("sector", "Umum")
+        sec_imp = get_sector_macro_impact(sec_name, g_macro_st)
+        try:
+            from data.fundamental import fetch_quarterly_financials as _fqf, classify_tri_factor_grade as _ctg
+            _qf = _fqf(selected)
+            _gr = _ctg(selected, _qf).get("grade", "C")
+        except Exception:
+            _gr = "C"
+        hz_st = calculate_multi_horizon_forecast(
+            selected, is_index=False, macro=g_macro_st, sector=sec_name, fundamental_grade=_gr
+        )
+
+    # ── 1. Dampak Makro Global pada Sektor Emiten Ini ────────
+    st.markdown(
+        f"""
+        <div style="background:{sec_imp['color']}18; border-left:6px solid {sec_imp['color']}; border-radius:8px; padding:12px 16px; margin-bottom:14px;">
+            <span style="font-size:1.05rem; font-weight:800; color:{sec_imp['color']};">
+                🌍 Dampak Makro & Geopolitik Global untuk Sektor {sec_name}: {sec_imp['emoji']} {sec_imp['label']}
+            </span>
+            <p style="margin:4px 0 0 0; color:#e6edf3; font-size:0.9rem;">{sec_imp['reason']}</p>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    if not hz_st.get("available"):
+        st.info(hz_st.get("reason", "Data historis emiten belum cukup (minimal 120 hari bursa)."))
+    else:
+        # ── 2. Radar Bottoming / Kesiapan Rebound ────────────
+        bt = hz_st["bottoming"]
+        bt_col = bt["color"]
+        st.markdown("### 🧭 1. Radar Bottoming & Kesiapan Rebound")
+        st.markdown(
+            f"""
+            <div style="background:{bt_col}18; border:2px solid {bt_col}; border-radius:10px; padding:14px 18px; margin-bottom:12px;">
+                <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap;">
+                    <div>
+                        <span style="font-size:1.1rem; font-weight:800; color:{bt_col};">{bt['stage']}</span>
+                        <p style="margin:6px 0 0 0; color:#e6edf3; font-size:0.92rem;">💡 {bt['advice']}</p>
+                    </div>
+                    <div style="text-align:right;">
+                        <span style="font-size:0.8rem; color:#8b949e;">Syarat Rebound Terpenuhi:</span><br/>
+                        <span style="font-size:1.6rem; font-weight:900; color:{bt_col};">{bt['score']} / {bt['max_score']}</span>
+                    </div>
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        for it in bt["items"]:
+            icon = "✅" if it["passed"] else "❌"
+            col_t = "#22c55e" if it["passed"] else "#ef4444"
+            st.markdown(f"{icon} **<span style='color:{col_t};'>{it['name']}</span>** — {it['detail']}", unsafe_allow_html=True)
+
+        st.divider()
+
+        # ── 3. Proyeksi 1 Minggu & 1 Bulan ───────────────────
+        st.markdown(f"### 🔭 2. Proyeksi Terkalibrasi ({hz_st['history_bars']} Hari Bursa sejak {hz_st['history_start']})")
+        c_h1, c_h2 = st.columns(2)
+        for col_box, hkey in [(c_h1, "1w"), (c_h2, "1m")]:
+            hdata = hz_st["horizons"].get(hkey, {})
+            with col_box:
+                with st.container(border=True):
+                    if not hdata.get("available"):
+                        st.info(f"Data belum cukup untuk {hdata.get('label', hkey)}.")
+                    else:
+                        st.markdown(f"#### 📅 Horizon: {hdata['label']}")
+                        st.markdown(f"<span style='color:{hdata['bias_color']}; font-weight:800; font-size:1.05rem;'>{hdata['bias']}</span>", unsafe_allow_html=True)
+                        m1, m2 = st.columns(2)
+                        m1.metric("Peluang Naik", f"{hdata['prob_up']}%", f"{hdata['edge_up']:+d}% vs normal ({hdata['base_up']}%)")
+                        m2.metric(f"Peluang Reli ≥ +{hdata['strong_thr_pct']}%", f"{hdata['prob_strong_up']}%", f"Median: {hdata['expected_ret_pct']:+.2f}%")
+                        st.progress(hdata["prob_up"] / 100.0)
+                        st.markdown(f"- 🔼 **Skenario Atas (P85):** `Rp {hdata['price_high']:,.0f}` ({hdata['high_pct']:+.1f}%)")
+                        st.markdown(f"- 📍 **Skenario Tengah (P50):** `Rp {hdata['price_mid']:,.0f}` ({hdata['expected_ret_pct']:+.2f}%)")
+                        st.markdown(f"- 🔻 **Skenario Bawah (P15):** `Rp {hdata['price_low']:,.0f}` ({hdata['low_pct']:+.1f}%)")
+                        st.markdown(f"- ⚠️ **Risiko Turun Dulu Sebelum Mantul (Median Max DD):** `{hdata['median_max_dd_pct']:+.2f}%`")
+                        st.caption(f"Dikalibrasi dari {hdata['n_similar']} hari paling mirip dalam {hdata['n_pool']} hari bursa historis.")
+
+        st.divider()
+
+        # ── 4. Seasonality Bulanan Emiten ────────────────────
+        seas = hz_st.get("seasonality", {})
+        if seas.get("available"):
+            st.markdown(f"### 📅 3. Pola Musiman Bulanan {selected} (5 Tahun)")
+            cm, nm = seas.get("current_month", {}), seas.get("next_month", {})
+            sc1, sc2 = st.columns(2)
+            if cm:
+                sc1.metric(f"Bulan Ini ({cm['name']})", f"{cm['win_rate']}% Hijau", f"Median Return: {cm['median_ret']:+.2f}% ({cm['n_years']} thn)")
+            if nm:
+                sc2.metric(f"Bulan Depan ({nm['name']})", f"{nm['win_rate']}% Hijau", f"Median Return: {nm['median_ret']:+.2f}% ({nm['n_years']} thn)")
+            df_s = pd.DataFrame(seas["months"])
+            fig_s = go.Figure(go.Bar(
+                x=df_s["name"],
+                y=df_s["median_ret"],
+                marker_color=["#22c55e" if v >= 0 else "#ef4444" for v in df_s["median_ret"]],
+                text=[f"{v:+.1f}% ({w:.0f}%)" for v, w in zip(df_s["median_ret"], df_s["win_rate"])],
+                textposition="outside",
+            ))
+            fig_s.update_layout(template="plotly_dark", height=240, margin=dict(l=10, r=10, t=25, b=10), yaxis_title="Median Return (%)")
+            st.plotly_chart(fig_s, width="stretch")
+
+        # ── 5. Rapor Akurasi Walk-Forward 1W & 1M ─────────────
+        with st.expander(f"📊 Rapor Uji Backtest Walk-Forward {selected} (1 Minggu & 1 Bulan)", expanded=False):
+            ev5 = evaluate_horizon_accuracy(selected, horizon=5, is_index=False)
+            ev20 = evaluate_horizon_accuracy(selected, horizon=20, is_index=False)
+            for lbl, ev in [("1 Minggu (5 Hari Bursa)", ev5), ("1 Bulan (20 Hari Bursa)", ev20)]:
+                st.markdown(f"**{lbl}:**")
+                if not ev.get("available"):
+                    st.caption(ev.get("reason", "Data belum cukup."))
+                else:
+                    st.caption(ev["verdict"])
+                    ec1, ec2, ec3, ec4 = st.columns(4)
+                    ec1.metric("Brier Skill", f"{ev['brier_skill']:+.1f}%", f"N={ev['n_tests']} uji")
+                    ec2.metric("Hit Sinyal Rebound", f"{ev['bull_hit']}%" if ev["bull_hit"] is not None else "—", f"Base {ev['base_up']}% ({ev['bull_calls']} sinyal)")
+                    ec3.metric("Avg Return Sinyal Naik", f"{ev['bull_avg_ret']:+.2f}%" if ev["bull_avg_ret"] is not None else "—")
+                    ec4.metric("Cakupan Rentang P15–P85", f"{ev['range_coverage']}%")
 
 
 # ════════════════════════════════════════════════════════
